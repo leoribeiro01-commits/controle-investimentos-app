@@ -1,754 +1,1629 @@
 import base64
-import hashlib
-import html
-import io
-import json
-import os
-import re
+import hmac
 import sqlite3
-import unicodedata
-from datetime import date, datetime
+import tempfile
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
-import plotly.express as px
 import requests
 import streamlit as st
-
-try:
-    import yfinance as yf
-    YFINANCE_OK = True
-except Exception:
-    YFINANCE_OK = False
-
-
-# ==============================================================================
-# CONFIGURAÇÃO DA PÁGINA & CSS (Sem barra lateral e sem controles superiores)
-# ==============================================================================
-TZ_BR = ZoneInfo("America/Campo_Grande")
-DB_DEFAULT_NAME = "investimentos.db"
-
-CLASSES_ATIVOS = [
-    "Ação - Dividendos",
-    "Ação - Crescimento",
-    "FII",
-    "Fiagro",
-    "ETF",
-    "BDR",
-    "Renda Fixa / Outros",
-]
-
-TIPOS_PROVENTOS = [
-    "Dividendo",
-    "JCP (Líquido)",
-    "Rendimento FII/Fiagro",
-    "Amortização",
-    "Restituição de Capital",
-    "Outros",
-]
-
-RISCOS_OPCOES = ["", "Baixo", "Moderado", "Alto"]
+import yfinance as yf
 
 st.set_page_config(
-    page_title="Controle de Investimentos",
+    page_title="Controle de Investimentos B3",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
+# Remove barra lateral, menu, cabeçalho e rodapé do Streamlit
 st.markdown(
     """
     <style>
-        /* Remove totalmente a barra lateral esquerda e o botão de expandir */
-        [data-testid="stSidebar"],
-        [data-testid="stSidebarNav"],
-        [data-testid="collapsedControl"],
-        [data-testid="stSidebarCollapsedControl"],
-        section[data-testid="stSidebar"] {
-            display: none !important;
-            visibility: hidden !important;
-            width: 0 !important;
-            min-width: 0 !important;
-        }
-
-        /* Remove barra/controles superiores e rodapé padrão do Streamlit */
-        header[data-testid="stHeader"],
-        header,
-        [data-testid="stToolbar"],
-        [data-testid="stAppToolbar"],
-        [data-testid="stDecoration"],
-        [data-testid="stStatusWidget"],
-        #MainMenu,
-        footer {
-            display: none !important;
-            visibility: hidden !important;
-            height: 0 !important;
-            min-height: 0 !important;
-        }
-
-        /* Ajusta margens superiores para encaixar título + botão Sair */
+        #MainMenu {visibility: hidden;}
+        footer {visibility: hidden;}
+        header {visibility: hidden;}
+        [data-testid="stHeader"] {display: none;}
+        [data-testid="stToolbar"] {display: none;}
+        [data-testid="stDecoration"] {display: none;}
+        [data-testid="stSidebar"] {display: none;}
+        [data-testid="collapsedControl"] {display: none;}
         .block-container {
-            padding-top: 1.0rem !important;
-            padding-bottom: 2.0rem !important;
-            max-width: 1440px !important;
-        }
-
-        /* Visual limpo para cards de métricas */
-        div[data-testid="stMetric"] {
-            background-color: rgba(128, 128, 128, 0.07);
-            border: 1px solid rgba(128, 128, 128, 0.18);
-            border-radius: 10px;
-            padding: 12px 14px;
-        }
-
-        /* Abas alinhadas e legíveis */
-        button[data-baseweb="tab"] {
-            font-weight: 600;
-            padding-left: 14px;
-            padding-right: 14px;
-        }
-
-        /* Destaque imediato da posição na Data COM */
-        .datacom-box {
-            background-color: rgba(46, 134, 222, 0.10);
-            border-left: 4px solid #2e86de;
-            border-radius: 8px;
-            padding: 10px 14px;
-            margin: 6px 0 12px 0;
-        }
-        .datacom-box-warn {
-            background-color: rgba(243, 156, 18, 0.12);
-            border-left: 4px solid #f39c12;
-            border-radius: 8px;
-            padding: 10px 14px;
-            margin: 6px 0 12px 0;
+            padding-top: 1.5rem;
+            padding-bottom: 2rem;
         }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
+try:
+    TZ_MS = ZoneInfo("America/Campo_Grande")
+except Exception:
+    TZ_MS = timezone(timedelta(hours=-4))
 
-# ==============================================================================
-# SECRETS & HELPERS GERAIS
-# ==============================================================================
-def _get_secret(*keys, default=""):
-    for k in keys:
-        try:
-            if k in st.secrets and st.secrets[k] not in (None, ""):
-                return str(st.secrets[k]).strip()
-        except Exception:
-            pass
-        val = os.getenv(k)
-        if val not in (None, ""):
-            return str(val).strip()
-    return default
+CLASSES_B3 = [
+    "Ação",
+    "FII",
+    "ETF",
+    "BDR",
+    "FI-Infra",
+    "Fiagro",
+    "Unit",
+    "Outro",
+]
+
+TIPOS_PROVENTO = [
+    "Dividendo",
+    "JCP",
+    "Rendimento (FII/FI-Infra/Fiagro)",
+    "Amortização",
+    "Bonificação em dinheiro",
+    "Aluguel / Reembolso",
+    "Outro",
+]
+
+CATEGORIAS_FUND = {
+    "dividendos": "Ações de Dividendos",
+    "crescimento": "Ações de Crescimento",
+    "fiis": "FIIs / Fiagros",
+}
+
+REQUIRED_SECRETS = (
+    "GITHUB_TOKEN",
+    "GITHUB_REPO",
+    "GITHUB_BRANCH",
+    "GITHUB_DB_PATH",
+    "APP_PASSWORD",
+)
+
+DB_PATH = Path(tempfile.gettempdir()) / "controle_investimentos_b3.db"
 
 
-def now_br():
-    return datetime.now(TZ_BR)
+def agora_ms() -> datetime:
+    return datetime.now(TZ_MS)
 
 
-def _is_valid_num(val):
-    if val is None:
-        return False
-    try:
-        f = float(val)
-        return not (np.isnan(f) or np.isinf(f))
-    except Exception:
-        return False
-
-
-def fmt_brl(valor, casas=2):
-    if not _is_valid_num(valor):
-        return "—"
+def fmt_brl(valor: float, casas: int = 2) -> str:
     s = f"{float(valor):,.{casas}f}"
     return "R$ " + s.replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def fmt_pct(valor, casas=2):
-    if not _is_valid_num(valor):
+def fmt_pct(valor: float | None, casas: int = 2) -> str:
+    if valor is None or pd.isna(valor):
         return "—"
-    s = f"{float(valor):,.{casas}f}%"
-    return s.replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{float(valor):.{casas}f}%".replace(".", ",")
 
 
-def fmt_num(valor, casas=2):
-    if not _is_valid_num(valor):
+def fmt_num(valor: float | None, casas: int = 2) -> str:
+    if valor is None or pd.isna(valor):
         return "—"
-    s = f"{float(valor):,.{casas}f}"
-    return s.replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{float(valor):,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def fmt_int(valor):
-    if not _is_valid_num(valor):
-        return "—"
-    return f"{int(round(float(valor)))}"
+def fmt_qtd(valor: float) -> str:
+    return f"{int(round(float(valor))):,}".replace(",", ".")
 
 
-def fmt_data_br(data_str):
-    if not data_str or str(data_str).strip() in ("", "None", "nan", "NaT"):
+def fmt_mes(ym: str) -> str:
+    partes = str(ym).split("-")
+    if len(partes) == 2:
+        return f"{partes[1]}/{partes[0]}"
+    return str(ym)
+
+
+def fmt_data_br(iso_str: str) -> str:
+    if not iso_str:
         return "—"
     try:
-        return datetime.strptime(str(data_str)[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
-    except Exception:
-        return str(data_str)
+        return datetime.strptime(str(iso_str)[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+    except ValueError:
+        return str(iso_str)
 
 
-def norm_ticker(t):
-    if not t:
-        return ""
-    return re.sub(r"[^A-Z0-9]", "", str(t).upper().strip())
+def normalizar_ticker(valor: str) -> str:
+    return valor.strip().upper().replace(" ", "").replace(".SA", "")
 
 
-def sugerir_classe_ticker(ticker):
-    t = norm_ticker(ticker)
-    if t.endswith("11"):
-        return "FII"
-    if t.endswith(("34", "35", "39")):
-        return "BDR"
-    if t.endswith(("3", "4", "5", "6")):
-        return "Ação - Dividendos"
-    return "Renda Fixa / Outros"
+def validar_secrets() -> bool:
+    faltando = [k for k in REQUIRED_SECRETS if k not in st.secrets or not str(st.secrets[k]).strip()]
+    if faltando:
+        st.error(
+            "Configuração incompleta nos Secrets do Streamlit. "
+            f"Chaves ausentes ou vazias: {', '.join(faltando)}"
+        )
+        return False
+    return True
 
 
-def _strip_accents_lower(text):
-    s = unicodedata.normalize("NFKD", str(text))
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+def tela_login() -> bool:
+    if st.session_state.get("autenticado"):
+        return True
 
+    st.title("📈 Controle de Investimentos B3")
+    st.write("Acesso protegido. Digite sua senha para continuar.")
 
-def _parse_br_num(val):
-    if val is None:
-        return np.nan
-    s = str(val).strip()
-    if s in ("", "-", "—", "N/A", "nan", "None"):
-        return np.nan
-    s = s.replace("R$", "").replace("%", "").replace("\xa0", "").replace(" ", "")
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
+    with st.form("form_login"):
+        senha_digitada = st.text_input("Senha", type="password")
+        entrar = st.form_submit_button("Entrar", type="primary")
+
+    if entrar:
+        senha_correta = str(st.secrets["APP_PASSWORD"])
+        if hmac.compare_digest(senha_digitada, senha_correta):
+            st.session_state["autenticado"] = True
+            st.rerun()
         else:
-            s = s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".")
-    try:
-        return float(s)
-    except Exception:
-        return np.nan
+            st.error("Senha incorreta.")
 
-
-def get_db_path():
-    return _get_secret("DB_FILENAME", "DB_PATH", default=DB_DEFAULT_NAME)
-
-
-def get_github_config():
-    token = _get_secret("GITHUB_TOKEN", "GH_TOKEN")
-    repo = _get_secret("GITHUB_REPO", "REPO_DADOS", "GITHUB_DATA_REPO")
-    owner = _get_secret("GITHUB_OWNER", "GITHUB_USER")
-    if repo and "/" not in repo and owner:
-        repo = f"{owner}/{repo}"
-    branch = _get_secret("GITHUB_BRANCH", default="main")
-    file_path = _get_secret("GITHUB_DB_PATH", "DB_FILENAME", default=DB_DEFAULT_NAME)
-    return {
-        "token": token,
-        "repo": repo,
-        "branch": branch,
-        "file_path": file_path,
-        "ativo": bool(token and repo and "/" in repo),
-    }
-
-
-def get_brapi_key():
-    key_session = st.session_state.get("brapi_api_key_runtime", "").strip()
-    if key_session:
-        return key_session
-    return _get_secret("BRAPI_API_KEY", "BRAPI_TOKEN", default="")
-
-
-# ==============================================================================
-# AUTENTICAÇÃO
-# ==============================================================================
-def verificar_login():
-    senha_cfg = _get_secret("APP_PASSWORD", "PASSWORD", "SENHA", "SENHA_APP")
-    if not senha_cfg:
-        st.warning(
-            "Configure `APP_PASSWORD` em **Settings → Secrets** no Streamlit Cloud "
-            "para ativar o bloqueio por senha."
-        )
-        return True
-
-    if st.session_state.get("autenticado", False):
-        return True
-
-    _, col_c, _ = st.columns([1.2, 1.3, 1.2])
-    with col_c:
-        st.markdown("<div style='height: 60px;'></div>", unsafe_allow_html=True)
-        st.markdown(
-            "<h2 style='text-align:center; margin-bottom:4px;'>📈 Controle de Investimentos</h2>"
-            "<p style='text-align:center; opacity:0.75; margin-bottom:20px;'>Acesso restrito</p>",
-            unsafe_allow_html=True,
-        )
-        with st.form("form_login", clear_on_submit=False):
-            senha_digitada = st.text_input("Senha de acesso", type="password", placeholder="Digite sua senha")
-            entrar = st.form_submit_button("Entrar", use_container_width=True, type="primary")
-            if entrar:
-                hash_in = hashlib.sha256(senha_digitada.encode("utf-8")).hexdigest()
-                hash_ok = hashlib.sha256(senha_cfg.encode("utf-8")).hexdigest()
-                if hash_in == hash_ok:
-                    st.session_state["autenticado"] = True
-                    st.rerun()
-                else:
-                    st.error("Senha incorreta.")
     return False
 
 
-# ==============================================================================
-# SINCRONIZAÇÃO COM GITHUB (API Contents)
-# ==============================================================================
-def github_pull_db(db_local_path=None):
-    cfg = get_github_config()
-    if not cfg["ativo"]:
-        return False, "Sincronização GitHub não configurada (verifique GITHUB_TOKEN e GITHUB_REPO em Secrets)."
-    if db_local_path is None:
-        db_local_path = get_db_path()
+# ---------------------------------------------------------------------------
+# Banco de dados SQLite + Migração automática + GitHub Contents API
+# ---------------------------------------------------------------------------
 
-    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['file_path']}?ref={cfg['branch']}"
-    headers = {
-        "Authorization": f"Bearer {cfg['token']}",
-        "Accept": "application/vnd.github+json",
-    }
+def _colunas_tabela(conn: sqlite3.Connection, tabela: str) -> set[str]:
+    cur = conn.execute(f"PRAGMA table_info({tabela})")
+    return {row[1] for row in cur.fetchall()}
+
+
+def init_db(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
     try:
-        resp = requests.get(url, headers=headers, timeout=20)
-        if resp.status_code == 404:
-            return False, f"Arquivo `{cfg['file_path']}` ainda não existe em `{cfg['repo']}`. Um novo banco será criado localmente."
-        if resp.status_code != 200:
-            return False, f"Erro HTTP {resp.status_code} ao baixar do GitHub: {resp.text[:180]}"
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS operacoes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                data_operacao TEXT NOT NULL,
+                numero_nota TEXT DEFAULT '',
+                ticker TEXT NOT NULL,
+                classe TEXT NOT NULL,
+                tipo_operacao TEXT NOT NULL,
+                quantidade INTEGER NOT NULL,
+                preco_unitario REAL NOT NULL,
+                taxas REAL NOT NULL DEFAULT 0.0,
+                irrf REAL NOT NULL DEFAULT 0.0,
+                observacao TEXT DEFAULT '',
+                criado_em TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS proventos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                data_com TEXT DEFAULT '',
+                data_pagamento TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                classe TEXT NOT NULL,
+                tipo_provento TEXT NOT NULL,
+                valor_por_cota REAL NOT NULL DEFAULT 0.0,
+                qtd_data_com INTEGER NOT NULL DEFAULT 0,
+                valor_liquido REAL NOT NULL,
+                observacao TEXT DEFAULT '',
+                criado_em TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watchlist_fundamentalista (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticker TEXT NOT NULL,
+                categoria TEXT NOT NULL,
+                criado_em TEXT NOT NULL,
+                UNIQUE(ticker, categoria)
+            )
+            """
+        )
 
-        data = resp.json()
-        content_b64 = data.get("content", "")
-        sha = data.get("sha", "")
-        if not content_b64:
-            download_url = data.get("download_url")
-            if download_url:
-                r2 = requests.get(download_url, headers=headers, timeout=25)
-                if r2.status_code != 200:
-                    return False, f"Erro ao baixar arquivo do GitHub: HTTP {r2.status_code}"
-                raw = r2.content
-            else:
-                return False, "Resposta vazia da API do GitHub."
-        else:
-            raw = base64.b64decode(content_b64)
+        # Migração segura para bancos já existentes
+        cols_op = _colunas_tabela(conn, "operacoes")
+        if "numero_nota" not in cols_op:
+            conn.execute("ALTER TABLE operacoes ADD COLUMN numero_nota TEXT DEFAULT ''")
+        if "irrf" not in cols_op:
+            conn.execute("ALTER TABLE operacoes ADD COLUMN irrf REAL NOT NULL DEFAULT 0.0")
 
-        tmp_path = db_local_path + ".tmp"
-        with open(tmp_path, "wb") as f:
-            f.write(raw)
+        cols_prov = _colunas_tabela(conn, "proventos")
+        if "data_com" not in cols_prov:
+            conn.execute("ALTER TABLE proventos ADD COLUMN data_com TEXT DEFAULT ''")
+        if "valor_por_cota" not in cols_prov:
+            conn.execute("ALTER TABLE proventos ADD COLUMN valor_por_cota REAL NOT NULL DEFAULT 0.0")
+        if "qtd_data_com" not in cols_prov:
+            conn.execute("ALTER TABLE proventos ADD COLUMN qtd_data_com INTEGER NOT NULL DEFAULT 0")
 
-        con_test = sqlite3.connect(tmp_path)
-        res = con_test.execute("PRAGMA integrity_check;").fetchone()
-        con_test.close()
-        if not res or res[0] != "ok":
-            os.remove(tmp_path)
-            return False, "Arquivo baixado do GitHub não é um SQLite válido."
-
-        os.replace(tmp_path, db_local_path)
-        st.session_state["github_db_sha"] = sha
-        st.session_state["ultima_sync"] = now_br().strftime("%d/%m/%Y %H:%M:%S")
-        return True, f"Banco sincronizado de `{cfg['repo']}` em {st.session_state['ultima_sync']}."
-    except Exception as e:
-        return False, f"Falha na sincronização (download): {e}"
+        conn.commit()
+    finally:
+        conn.close()
 
 
-def github_push_db(mensagem="Atualização automática via Streamlit", db_local_path=None):
-    cfg = get_github_config()
-    if not cfg["ativo"]:
-        return False, "GitHub não configurado — alterações salvas localmente."
-    if db_local_path is None:
-        db_local_path = get_db_path()
-    if not os.path.exists(db_local_path):
-        return False, "Banco local não encontrado."
-
-    url = f"https://api.github.com/repos/{cfg['repo']}/contents/{cfg['file_path']}"
-    headers = {
-        "Authorization": f"Bearer {cfg['token']}",
-        "Accept": "application/vnd.github+json",
+def github_headers(raw: bool = False) -> dict:
+    accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
+    return {
+        "Authorization": f"Bearer {str(st.secrets['GITHUB_TOKEN']).strip()}",
+        "Accept": accept,
+        "X-GitHub-Api-Version": "2026-03-10",
     }
+
+
+def github_repo_url() -> str:
+    repo = str(st.secrets["GITHUB_REPO"]).strip()
+    return f"https://api.github.com/repos/{repo}"
+
+
+def github_contents_url() -> str:
+    path = str(st.secrets["GITHUB_DB_PATH"]).strip().lstrip("/")
+    return f"{github_repo_url()}/contents/{path}"
+
+
+def github_branch() -> str:
+    return str(st.secrets["GITHUB_BRANCH"]).strip()
+
+
+def verificar_acesso_repo() -> tuple[bool, str]:
     try:
-        sha = st.session_state.get("github_db_sha")
-        r_meta = requests.get(f"{url}?ref={cfg['branch']}", headers=headers, timeout=15)
-        if r_meta.status_code == 200:
-            sha = r_meta.json().get("sha", sha)
+        resp = requests.get(github_repo_url(), headers=github_headers(), timeout=20)
+    except requests.RequestException as exc:
+        return False, f"Falha de conexão com o GitHub: {exc}"
 
-        with open(db_local_path, "rb") as f:
-            encoded = base64.b64encode(f.read()).decode("utf-8")
-
-        payload = {
-            "message": mensagem,
-            "content": encoded,
-            "branch": cfg["branch"],
-        }
-        if sha:
-            payload["sha"] = sha
-
-        resp = requests.put(url, headers=headers, json=payload, timeout=25)
-        if resp.status_code not in (200, 201):
-            return False, f"Erro HTTP {resp.status_code} ao enviar para o GitHub: {resp.text[:200]}"
-
-        new_sha = resp.json().get("content", {}).get("sha", "")
-        if new_sha:
-            st.session_state["github_db_sha"] = new_sha
-        st.session_state["ultima_sync"] = now_br().strftime("%d/%m/%Y %H:%M:%S")
-        return True, f"Sincronizado com `{cfg['repo']}` em {st.session_state['ultima_sync']}."
-    except Exception as e:
-        return False, f"Falha na sincronização (upload): {e}"
-
-
-# ==============================================================================
-# BANCO DE DADOS SQLITE + MIGRAÇÕES SEGURAS
-# ==============================================================================
-def get_conn():
-    con = sqlite3.connect(get_db_path(), check_same_thread=False)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys = ON;")
-    return con
-
-
-def _table_columns(con, table_name):
-    rows = con.execute(f"PRAGMA table_info({table_name})").fetchall()
-    return {r[1] for r in rows}
-
-
-def init_and_migrate_db():
-    con = get_conn()
-    cur = con.cursor()
-
-    # 1. Notas de Corretagem
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS notas_corretagem (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            numero_nota TEXT NOT NULL,
-            data_pregao TEXT NOT NULL,
-            corretora TEXT DEFAULT '',
-            taxas_totais REAL NOT NULL DEFAULT 0.0,
-            irrf_total REAL NOT NULL DEFAULT 0.0,
-            observacao TEXT DEFAULT '',
-            criado_em TEXT
+    if resp.status_code == 200:
+        return True, "ok"
+    if resp.status_code in (401, 403):
+        return (
+            False,
+            f"Sem permissão no repositório (HTTP {resp.status_code}). "
+            "Verifique o GITHUB_TOKEN e a permissão Contents (Read and write).",
         )
-        """
-    )
+    if resp.status_code == 404:
+        return False, "Repositório de dados não encontrado (HTTP 404). Confira GITHUB_REPO."
+    return False, f"Erro ao consultar repositório (HTTP {resp.status_code})."
 
-    # 2. Operações
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS operacoes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nota_id INTEGER,
-            numero_nota TEXT DEFAULT '',
-            data_operacao TEXT NOT NULL,
-            corretora TEXT DEFAULT '',
-            ticker TEXT NOT NULL,
-            classe TEXT NOT NULL,
-            tipo TEXT NOT NULL,
-            quantidade INTEGER NOT NULL,
-            preco_unitario REAL NOT NULL,
-            valor_bruto REAL NOT NULL DEFAULT 0.0,
-            taxas REAL NOT NULL DEFAULT 0.0,
-            irrf_dedo_duro REAL NOT NULL DEFAULT 0.0,
-            valor_liquido REAL NOT NULL DEFAULT 0.0,
-            observacao TEXT DEFAULT '',
-            criado_em TEXT
+
+def obter_sha_remoto() -> tuple[bool, str | None, str]:
+    try:
+        resp = requests.get(
+            github_contents_url(),
+            headers=github_headers(),
+            params={"ref": github_branch()},
+            timeout=20,
         )
-        """
-    )
+    except requests.RequestException as exc:
+        return False, None, f"Falha de conexão com o GitHub: {exc}"
 
-    cols_ops = _table_columns(con, "operacoes")
-    for col, cdef in [
-        ("nota_id", "INTEGER"),
-        ("numero_nota", "TEXT DEFAULT ''"),
-        ("corretora", "TEXT DEFAULT ''"),
-        ("data_operacao", "TEXT DEFAULT ''"),
-        ("valor_bruto", "REAL NOT NULL DEFAULT 0.0"),
-        ("taxas", "REAL NOT NULL DEFAULT 0.0"),
-        ("irrf_dedo_duro", "REAL NOT NULL DEFAULT 0.0"),
-        ("valor_liquido", "REAL NOT NULL DEFAULT 0.0"),
-        ("observacao", "TEXT DEFAULT ''"),
-        ("criado_em", "TEXT"),
-    ]:
-        if col not in cols_ops:
-            cur.execute(f"ALTER TABLE operacoes ADD COLUMN {col} {cdef}")
+    if resp.status_code == 200:
+        return True, resp.json().get("sha"), "ok"
+    if resp.status_code == 404:
+        repo_ok, repo_msg = verificar_acesso_repo()
+        if not repo_ok:
+            return False, None, repo_msg
+        return True, None, "nao_existe"
+    return False, None, f"Erro ao verificar banco no GitHub (HTTP {resp.status_code})."
 
-    cols_ops = _table_columns(con, "operacoes")
-    if "data" in cols_ops:
-        cur.execute(
-            "UPDATE operacoes SET data_operacao = data WHERE (data_operacao IS NULL OR data_operacao = '') AND data IS NOT NULL"
+
+def baixar_db_github(db_path: Path) -> tuple[bool, str]:
+    try:
+        resp = requests.get(
+            github_contents_url(),
+            headers=github_headers(),
+            params={"ref": github_branch()},
+            timeout=25,
         )
-    cur.execute(
-        """
-        UPDATE operacoes
-        SET valor_bruto = COALESCE(quantidade, 0) * COALESCE(preco_unitario, 0)
-        WHERE valor_bruto = 0 AND quantidade > 0 AND preco_unitario > 0
-        """
-    )
-    cur.execute(
-        """
-        UPDATE operacoes
-        SET valor_liquido = CASE
-            WHEN UPPER(tipo) LIKE 'V%' THEN valor_bruto - COALESCE(taxas, 0) - COALESCE(irrf_dedo_duro, 0)
-            ELSE valor_bruto + COALESCE(taxas, 0)
-        END
-        WHERE valor_liquido = 0 AND valor_bruto > 0
-        """
-    )
+    except requests.RequestException as exc:
+        return False, f"Falha de conexão ao baixar banco do GitHub: {exc}"
 
-    # 3. Proventos
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS proventos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ticker TEXT NOT NULL,
-            classe TEXT NOT NULL,
-            tipo_provento TEXT NOT NULL DEFAULT 'Dividendo',
-            data_com TEXT NOT NULL,
-            data_pagamento TEXT NOT NULL,
-            qtd_na_data_com INTEGER NOT NULL DEFAULT 0,
-            valor_por_cota REAL NOT NULL DEFAULT 0.0,
-            valor_total REAL NOT NULL DEFAULT 0.0,
-            observacao TEXT DEFAULT '',
-            criado_em TEXT
-        )
-        """
-    )
+    if resp.status_code == 404:
+        repo_ok, repo_msg = verificar_acesso_repo()
+        if not repo_ok:
+            return False, repo_msg
+        init_db(db_path)
+        st.session_state["github_db_sha"] = None
+        st.session_state["ultimo_sync"] = agora_ms().strftime("%d/%m/%Y %H:%M:%S")
+        return True, "Repositório conectado! O arquivo investimentos.db será criado no primeiro lançamento."
 
-    cols_prov = _table_columns(con, "proventos")
-    for col, cdef in [
-        ("classe", "TEXT DEFAULT ''"),
-        ("tipo_provento", "TEXT NOT NULL DEFAULT 'Dividendo'"),
-        ("data_com", "TEXT DEFAULT ''"),
-        ("data_pagamento", "TEXT DEFAULT ''"),
-        ("qtd_na_data_com", "INTEGER NOT NULL DEFAULT 0"),
-        ("valor_por_cota", "REAL NOT NULL DEFAULT 0.0"),
-        ("valor_total", "REAL NOT NULL DEFAULT 0.0"),
-        ("observacao", "TEXT DEFAULT ''"),
-        ("criado_em", "TEXT"),
-    ]:
-        if col not in cols_prov:
-            cur.execute(f"ALTER TABLE proventos ADD COLUMN {col} {cdef}")
+    if resp.status_code != 200:
+        return False, f"Erro HTTP {resp.status_code} ao ler o GitHub: {resp.text[:200]}"
 
-    cols_prov = _table_columns(con, "proventos")
-    if "tipo" in cols_prov:
-        cur.execute(
-            "UPDATE proventos SET tipo_provento = tipo WHERE (tipo_provento IS NULL OR tipo_provento = '' OR tipo_provento = 'Dividendo') AND tipo IS NOT NULL AND tipo != ''"
-        )
-    if "valor" in cols_prov:
-        cur.execute(
-            "UPDATE proventos SET valor_total = valor WHERE valor_total = 0 AND valor IS NOT NULL AND valor > 0"
-        )
-    if "valor_liquido" in cols_prov:
-        cur.execute(
-            "UPDATE proventos SET valor_total = valor_liquido WHERE valor_total = 0 AND valor_liquido IS NOT NULL AND valor_liquido > 0"
-        )
-    if "data" in cols_prov:
-        cur.execute(
-            "UPDATE proventos SET data_pagamento = data WHERE (data_pagamento IS NULL OR data_pagamento = '') AND data IS NOT NULL"
-        )
-    cur.execute(
-        "UPDATE proventos SET data_com = data_pagamento WHERE (data_com IS NULL OR data_com = '') AND data_pagamento != ''"
-    )
+    data = resp.json()
+    sha = data.get("sha")
+    content_b64 = data.get("content", "")
 
-    # 4. Cadastro de Ativos & Watchlist Fundamentalista
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ativos_cadastro (
-            ticker TEXT PRIMARY KEY,
-            classe TEXT NOT NULL,
-            setor TEXT DEFAULT '',
-            risco TEXT DEFAULT '',
-            preco_teto REAL DEFAULT 0.0,
-            vacancia_manual REAL,
-            payout_manual REAL,
-            cagr_receita_manual REAL,
-            cagr_lucro_manual REAL,
-            div_liq_ebitda_manual REAL,
-            recorrencia TEXT DEFAULT '',
-            em_watchlist INTEGER DEFAULT 0,
-            notas TEXT DEFAULT '',
-            atualizado_em TEXT
-        )
-        """
-    )
-
-    cur.execute(
-        """
-        INSERT OR IGNORE INTO ativos_cadastro (ticker, classe, atualizado_em)
-        SELECT DISTINCT UPPER(TRIM(ticker)), COALESCE(NULLIF(TRIM(classe), ''), 'Renda Fixa / Outros'), ?
-        FROM operacoes
-        WHERE ticker IS NOT NULL AND TRIM(ticker) != ''
-        """,
-        (now_br().isoformat(timespec="seconds"),),
-    )
-
-    # 5. Cache de Indicadores Fundamentalistas
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS fundamentos_cache (
-            ticker TEXT PRIMARY KEY,
-            fonte TEXT DEFAULT '',
-            cotacao REAL,
-            dados_json TEXT DEFAULT '{}',
-            atualizado_em TEXT
-        )
-        """
-    )
-
-    con.commit()
-    con.close()
-
-
-# ==============================================================================
-# CÁLCULOS FINANCEIROS: RATEIO, POSIÇÃO, PREÇO MÉDIO & DATA COM
-# ==============================================================================
-def ratear_taxas_nota(itens, taxas_totais):
-    """
-    Rateia proporcionalmente ao volume financeiro bruto (qtd * preco_unitario).
-    Ajusta eventual diferença de centavos no item de maior volume para garantir
-    soma(taxa_rateada) == round(taxas_totais, 2).
-    """
-    taxas_totais = round(max(0.0, float(taxas_totais or 0.0)), 2)
-    brutos = [int(it["quantidade"]) * float(it["preco_unitario"]) for it in itens]
-    total_bruto = sum(brutos)
-
-    resultados = []
-    if not itens:
-        return resultados
-
-    if total_bruto <= 0 or taxas_totais == 0.0:
-        taxas_ind = [0.0] * len(itens)
+    if content_b64:
+        raw_bytes = base64.b64decode(content_b64)
+    elif data.get("size", 0) > 0:
+        try:
+            resp_raw = requests.get(
+                github_contents_url(),
+                headers=github_headers(raw=True),
+                params={"ref": github_branch()},
+                timeout=30,
+            )
+            if resp_raw.status_code != 200:
+                return False, f"Erro HTTP {resp_raw.status_code} ao baixar arquivo bruto."
+            raw_bytes = resp_raw.content
+        except requests.RequestException as exc:
+            return False, f"Falha ao baixar arquivo bruto: {exc}"
     else:
-        taxas_ind = [round(taxas_totais * (b / total_bruto), 2) for b in brutos]
-        diff = round(taxas_totais - sum(taxas_ind), 2)
-        if abs(diff) > 0:
-            idx_maior = int(np.argmax(brutos))
-            taxas_ind[idx_maior] = round(max(0.0, taxas_ind[idx_maior] + diff), 2)
+        init_db(db_path)
+        st.session_state["github_db_sha"] = sha
+        st.session_state["ultimo_sync"] = agora_ms().strftime("%d/%m/%Y %H:%M:%S")
+        return True, "Banco sincronizado."
 
-    for it, bruto, tx in zip(itens, brutos, taxas_ind):
-        tipo = it["tipo"]
-        qtd = int(it["quantidade"])
-        preco = float(it["preco_unitario"])
-        irrf = round(float(it.get("irrf_dedo_duro", 0.0) or 0.0), 2) if tipo == "Venda" else 0.0
-        peso_pct = (bruto / total_bruto * 100.0) if total_bruto > 0 else 0.0
+    if raw_bytes and not raw_bytes.startswith(b"SQLite format 3\x00"):
+        return False, "O arquivo baixado do GitHub não é um banco SQLite válido."
 
-        if tipo == "Compra":
-            val_liq = round(bruto + tx, 2)
-            preco_efetivo = val_liq / qtd if qtd > 0 else preco
-        else:
-            val_liq = round(bruto - tx - irrf, 2)
-            preco_efetivo = (bruto - tx) / qtd if qtd > 0 else preco
+    tmp_path = db_path.with_suffix(".tmp")
+    tmp_path.write_bytes(raw_bytes)
+    tmp_path.replace(db_path)
+    init_db(db_path)
 
-        resultados.append(
-            {
-                **it,
-                "quantidade": qtd,
-                "preco_unitario": preco,
-                "valor_bruto": round(bruto, 2),
-                "peso_pct": round(peso_pct, 2),
-                "taxas": tx,
-                "irrf_dedo_duro": irrf,
-                "valor_liquido": val_liq,
-                "preco_efetivo": round(preco_efetivo, 4),
-            }
+    st.session_state["github_db_sha"] = sha
+    st.session_state["ultimo_sync"] = agora_ms().strftime("%d/%m/%Y %H:%M:%S")
+    return True, "Banco sincronizado com o GitHub."
+
+
+def enviar_db_github(db_path: Path, mensagem_commit: str) -> tuple[bool, str]:
+    raw_bytes = db_path.read_bytes()
+    payload = {
+        "message": mensagem_commit,
+        "content": base64.b64encode(raw_bytes).decode("ascii"),
+        "branch": github_branch(),
+    }
+    sha_atual = st.session_state.get("github_db_sha")
+    if sha_atual:
+        payload["sha"] = sha_atual
+
+    try:
+        resp = requests.put(
+            github_contents_url(),
+            headers=github_headers(),
+            json=payload,
+            timeout=30,
         )
-    return resultados
+    except requests.RequestException as exc:
+        return False, f"Falha de conexão ao salvar no GitHub: {exc}"
+
+    if resp.status_code in (200, 201):
+        novo_sha = resp.json().get("content", {}).get("sha")
+        st.session_state["github_db_sha"] = novo_sha
+        st.session_state["ultimo_sync"] = agora_ms().strftime("%d/%m/%Y %H:%M:%S")
+        return True, "Salvo e sincronizado com o GitHub!"
+
+    if resp.status_code == 409:
+        return (
+            False,
+            "Conflito de versão: o banco foi alterado em outro dispositivo. "
+            "Vá na aba 'Configurações' e clique em 'Sincronizar do GitHub'.",
+        )
+
+    return False, f"Erro HTTP {resp.status_code} ao enviar para o GitHub: {resp.text[:250]}"
 
 
-def carregar_tabelas():
-    con = get_conn()
-    df_notas = pd.read_sql_query("SELECT * FROM notas_corretagem ORDER BY data_pregao DESC, id DESC", con)
-    df_ops = pd.read_sql_query("SELECT * FROM operacoes ORDER BY data_operacao ASC, id ASC", con)
-    df_prov = pd.read_sql_query("SELECT * FROM proventos ORDER BY data_com DESC, data_pagamento DESC, id DESC", con)
-    df_cad = pd.read_sql_query("SELECT * FROM ativos_cadastro ORDER BY ticker ASC", con)
-    df_cache = pd.read_sql_query("SELECT * FROM fundamentos_cache ORDER BY ticker ASC", con)
-    con.close()
+def executar_escrita(fn_db, mensagem_commit: str) -> tuple[bool, str]:
+    ok_sha, sha_remoto, msg_sha = obter_sha_remoto()
+    if not ok_sha:
+        return False, msg_sha
 
-    if not df_ops.empty:
-        df_ops["ticker"] = df_ops["ticker"].astype(str).str.upper().str.strip()
-        df_ops["quantidade"] = pd.to_numeric(df_ops["quantidade"], errors="coerce").fillna(0).round().astype(int)
-        for col in ("preco_unitario", "valor_bruto", "taxas", "irrf_dedo_duro", "valor_liquido"):
-            df_ops[col] = pd.to_numeric(df_ops[col], errors="coerce").fillna(0.0)
-        df_ops["tipo"] = df_ops["tipo"].apply(lambda x: "Venda" if str(x).strip().upper().startswith("V") else "Compra")
+    if sha_remoto != st.session_state.get("github_db_sha"):
+        ok_dl, msg_dl = baixar_db_github(DB_PATH)
+        if not ok_dl:
+            return False, msg_dl
 
-    if not df_prov.empty:
-        df_prov["ticker"] = df_prov["ticker"].astype(str).str.upper().str.strip()
-        df_prov["qtd_na_data_com"] = pd.to_numeric(df_prov["qtd_na_data_com"], errors="coerce").fillna(0).round().astype(int)
-        for col in ("valor_por_cota", "valor_total"):
-            df_prov[col] = pd.to_numeric(df_prov[col], errors="coerce").fillna(0.0)
+    backup_bytes = DB_PATH.read_bytes() if DB_PATH.exists() else None
 
-    return df_notas, df_ops, df_prov, df_cad, df_cache
+    try:
+        fn_db(DB_PATH)
+    except ValueError as exc:
+        if backup_bytes is not None:
+            DB_PATH.write_bytes(backup_bytes)
+        return False, str(exc)
+
+    ok_up, msg_up = enviar_db_github(DB_PATH, mensagem_commit)
+    if not ok_up:
+        if backup_bytes is not None:
+            DB_PATH.write_bytes(backup_bytes)
+        return False, msg_up
+
+    return True, msg_up
 
 
-def calcular_quantidade_na_data(df_ops, ticker, data_limite_str):
-    """
-    Calcula a quantidade inteira do ticker no fechamento da data informada
-    (data_operacao <= data_limite_str).
-    """
+# ---------------------------------------------------------------------------
+# Leituras, gravações e cálculos B3
+# ---------------------------------------------------------------------------
+
+def carregar_operacoes() -> pd.DataFrame:
+    init_db(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        df = pd.read_sql_query(
+            """
+            SELECT id, data_operacao, numero_nota, ticker, classe, tipo_operacao,
+                   quantidade, preco_unitario, taxas, irrf, observacao
+            FROM operacoes
+            ORDER BY data_operacao ASC, id ASC
+            """,
+            conn,
+        )
+    finally:
+        conn.close()
+
+    if not df.empty:
+        df["numero_nota"] = df["numero_nota"].fillna("").astype(str)
+        df["quantidade"] = pd.to_numeric(df["quantidade"], errors="coerce").fillna(0).round().astype(int)
+        df["preco_unitario"] = pd.to_numeric(df["preco_unitario"], errors="coerce").fillna(0.0)
+        df["taxas"] = pd.to_numeric(df["taxas"], errors="coerce").fillna(0.0)
+        df["irrf"] = pd.to_numeric(df["irrf"], errors="coerce").fillna(0.0)
+        df["mes"] = df["data_operacao"].astype(str).str.slice(0, 7)
+    return df
+
+
+def carregar_proventos() -> pd.DataFrame:
+    init_db(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        df = pd.read_sql_query(
+            """
+            SELECT id, data_com, data_pagamento, ticker, classe, tipo_provento,
+                   valor_por_cota, qtd_data_com, valor_liquido, observacao
+            FROM proventos
+            ORDER BY data_pagamento ASC, id ASC
+            """,
+            conn,
+        )
+    finally:
+        conn.close()
+
+    if not df.empty:
+        df["data_com"] = df["data_com"].fillna("").astype(str)
+        df["valor_por_cota"] = pd.to_numeric(df["valor_por_cota"], errors="coerce").fillna(0.0)
+        df["qtd_data_com"] = pd.to_numeric(df["qtd_data_com"], errors="coerce").fillna(0).round().astype(int)
+        df["valor_liquido"] = pd.to_numeric(df["valor_liquido"], errors="coerce").fillna(0.0)
+        df["mes"] = df["data_pagamento"].astype(str).str.slice(0, 7)
+    return df
+
+
+def carregar_watchlist(categoria: str | None = None) -> pd.DataFrame:
+    init_db(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        if categoria:
+            df = pd.read_sql_query(
+                "SELECT id, ticker, categoria FROM watchlist_fundamentalista WHERE categoria = ? ORDER BY ticker ASC",
+                conn,
+                params=(categoria,),
+            )
+        else:
+            df = pd.read_sql_query(
+                "SELECT id, ticker, categoria FROM watchlist_fundamentalista ORDER BY categoria ASC, ticker ASC",
+                conn,
+            )
+    finally:
+        conn.close()
+    return df
+
+
+def mapa_classes_existentes(df_ops: pd.DataFrame) -> dict[str, str]:
+    if df_ops.empty:
+        return {}
+    return dict(zip(df_ops["ticker"].astype(str), df_ops["classe"].astype(str)))
+
+
+def quantidade_na_data(df_ops: pd.DataFrame, ticker: str, data_iso: str) -> int:
     if df_ops.empty or not ticker:
         return 0
-    t = norm_ticker(ticker)
-    sub = df_ops[(df_ops["ticker"] == t) & (df_ops["data_operacao"].astype(str).str[:10] <= str(data_limite_str)[:10])]
+    sub = df_ops[(df_ops["ticker"] == ticker) & (df_ops["data_operacao"] <= data_iso)]
     if sub.empty:
         return 0
-    compras = int(sub.loc[sub["tipo"] == "Compra", "quantidade"].sum())
-    vendas = int(sub.loc[sub["tipo"] == "Venda", "quantidade"].sum())
-    return max(0, compras - vendas)
+    compras = int(sub[sub["tipo_operacao"] == "Compra"]["quantidade"].sum())
+    vendas = int(sub[sub["tipo_operacao"] == "Venda"]["quantidade"].sum())
+    return max(compras - vendas, 0)
 
 
-def calcular_carteira_e_vendas(df_ops, df_cad):
-    """
-    Calcula posição consolidada (PM ponderado com rateio de taxas) e histórico de vendas.
-    O IRRF dedo-duro (0,005%) é mantido separado como imposto antecipado a compensar.
-    """
+def ratear_taxas_itens(itens: list[dict], taxas_totais: float) -> list[dict]:
+    """Rateia as taxas e emolumentos da nota proporcionalmente ao valor bruto de cada item."""
+    if not itens:
+        return []
+    brutos = [int(i["quantidade"]) * float(i["preco_unitario"]) for i in itens]
+    total_bruto = sum(brutos)
+    resultado = []
+    soma_alocada = 0.0
+
+    for idx, (item, bruto) in enumerate(zip(itens, brutos)):
+        if total_bruto > 0:
+            if idx == len(itens) - 1:
+                taxa_item = round(max(float(taxas_totais) - soma_alocada, 0.0), 4)
+            else:
+                taxa_item = round(float(taxas_totais) * (bruto / total_bruto), 4)
+                soma_alocada += taxa_item
+        else:
+            taxa_item = 0.0
+
+        irrf_item = float(item.get("irrf", 0.0)) if item["tipo_operacao"] == "Venda" else 0.0
+        copia = dict(item)
+        copia["valor_bruto"] = bruto
+        copia["taxas_rateadas"] = taxa_item
+        copia["irrf"] = irrf_item
+        if copia["tipo_operacao"] == "Compra":
+            copia["valor_liquido"] = bruto + taxa_item
+            copia["custo_unit_efetivo"] = copia["valor_liquido"] / int(copia["quantidade"])
+        else:
+            copia["valor_liquido"] = bruto - taxa_item - irrf_item
+            copia["custo_unit_efetivo"] = copia["valor_liquido"] / int(copia["quantidade"])
+        resultado.append(copia)
+    return resultado
+
+
+def calcular_posicoes(df_ops: pd.DataFrame) -> pd.DataFrame:
     if df_ops.empty:
-        return pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(
+            columns=["ticker", "classe", "quantidade", "preco_medio", "custo_total"]
+        )
 
-    mapa_classe = {}
-    if not df_cad.empty:
-        for _, r in df_cad.iterrows():
-            mapa_classe[norm_ticker(r["ticker"])] = str(r["classe"])
+    posicoes: dict[str, dict] = {}
+    df_ord = df_ops.sort_values(["data_operacao", "id"], ascending=True)
 
-    df_ord = df_ops.copy()
-    df_ord["_ordem_tipo"] = df_ord["tipo"].apply(lambda t: 0 if t == "Compra" else 1)
-    df_ord = df_ord.sort_values(["data_operacao", "_ordem_tipo", "id"])
+    for row in df_ord.itertuples(index=False):
+        ticker = str(row.ticker)
+        pos = posicoes.setdefault(
+            ticker,
+            {"classe": str(row.classe), "quantidade": 0, "custo_total": 0.0, "preco_medio": 0.0},
+        )
+        qtd = int(row.quantidade)
+        preco = float(row.preco_unitario)
+        taxas = float(row.taxas)
 
-    estado = {}
-    vendas_realizadas = []
+        if row.tipo_operacao == "Compra":
+            pos["quantidade"] += qtd
+            pos["custo_total"] += (qtd * preco) + taxas
+            pos["preco_medio"] = (
+                pos["custo_total"] / pos["quantidade"] if pos["quantidade"] > 0 else 0.0
+            )
+            pos["classe"] = str(row.classe)
+        else:
+            qtd_venda = min(qtd, pos["quantidade"])
+            custo_baixado = qtd_venda * pos["preco_medio"]
+            pos["quantidade"] -= qtd_venda
+            pos["custo_total"] = max(pos["custo_total"] - custo_baixado, 0.0)
+            if pos["quantidade"] <= 0:
+                pos["quantidade"] = 0
+                pos["custo_total"] = 0.0
+                pos["preco_medio"] = 0.0
 
-    for _, row in df_ord.iterrows():
-        t = norm_ticker(row["ticker"])
-        classe = mapa_classe.get(t) or str(row["classe"]) or sugerir_classe_ticker(t)
-        qtd = int(row["quantidade"])
-        preco = float(row["preco_unitario"])
-        bruto = float(row["valor_bruto"]) if float(row["valor_bruto"]) > 0 else qtd * preco
-        taxa = float(row["taxas"])
-        irrf = float(row["irrf_dedo_duro"])
+    linhas = [
+        {
+            "ticker": ticker,
+            "classe": dados["classe"],
+            "quantidade": int(dados["quantidade"]),
+            "preco_medio": dados["preco_medio"],
+            "custo_total": dados["custo_total"],
+        }
+        for ticker, dados in posicoes.items()
+        if dados["quantidade"] > 0
+    ]
+    if not linhas:
+        return pd.DataFrame(
+            columns=["ticker", "classe", "quantidade", "preco_medio", "custo_total"]
+        )
 
-        if t not in estado:
-            estado[t] = {
-                "ticker": t,
-                "classe": classe,
-                "quantidade": 0,
-                "custo_total": 0.0,
-                "pm": 0.0,
-                "taxas_compra_acum": 0.0,
-                "irrf_acum": 0.0,
-                "resultado_realizado": 0.0,
+    return pd.DataFrame(linhas).sort_values("custo_total", ascending=False).reset_index(drop=True)
+
+
+def calcular_evolucao_mensal(df_ops: pd.DataFrame, df_prov: pd.DataFrame) -> pd.DataFrame:
+    meses = set()
+    if not df_ops.empty:
+        meses.update(df_ops["mes"].astype(str).tolist())
+    if not df_prov.empty:
+        meses.update(df_prov["mes"].astype(str).tolist())
+
+    if not meses:
+        return pd.DataFrame()
+
+    linhas = []
+    for mes in sorted(meses):
+        compras = 0.0
+        vendas = 0.0
+        irrf_total = 0.0
+        if not df_ops.empty:
+            sub_ops = df_ops[df_ops["mes"] == mes]
+            sub_c = sub_ops[sub_ops["tipo_operacao"] == "Compra"]
+            sub_v = sub_ops[sub_ops["tipo_operacao"] == "Venda"]
+            if not sub_c.empty:
+                compras = float((sub_c["quantidade"] * sub_c["preco_unitario"] + sub_c["taxas"]).sum())
+            if not sub_v.empty:
+                vendas = float(
+                    (sub_v["quantidade"] * sub_v["preco_unitario"] - sub_v["taxas"] - sub_v["irrf"]).sum()
+                )
+                irrf_total = float(sub_v["irrf"].sum())
+
+        dividendos = 0.0
+        jcp = 0.0
+        rendimentos = 0.0
+        outros = 0.0
+        total_prov = 0.0
+        if not df_prov.empty:
+            sub_p = df_prov[df_prov["mes"] == mes]
+            if not sub_p.empty:
+                total_prov = float(sub_p["valor_liquido"].sum())
+                dividendos = float(sub_p[sub_p["tipo_provento"] == "Dividendo"]["valor_liquido"].sum())
+                jcp = float(sub_p[sub_p["tipo_provento"] == "JCP"]["valor_liquido"].sum())
+                rendimentos = float(
+                    sub_p[sub_p["tipo_provento"] == "Rendimento (FII/FI-Infra/Fiagro)"]["valor_liquido"].sum()
+                )
+                outros = max(total_prov - dividendos - jcp - rendimentos, 0.0)
+
+        linhas.append(
+            {
+                "mes_iso": mes,
+                "Mês": fmt_mes(mes),
+                "compras": compras,
+                "vendas": vendas,
+                "irrf": irrf_total,
+                "aporte_liq": compras - vendas,
+                "dividendos": dividendos,
+                "jcp": jcp,
+                "rendimentos": rendimentos,
+                "outros": outros,
+                "proventos_total": total_prov,
             }
+        )
 
-        st_t = estado[t]
-        st_t["classe"] = classe
+    return pd.DataFrame(linhas)
 
-        if row["tipo"] == "Compra":
-            custo_op = bruto + taxa
-            st_t["quantidade"] += qtd
-            st_t["custo_total"] += custo_op
-            st_t["taxas
+
+def inserir_nota_corretagem(
+    db_path: Path,
+    numero_nota: str,
+    data_op: str,
+    itens_rateados: list[dict],
+    obs_nota: str,
+) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        # Valida saldos para vendas considerando compras anteriores e itens da própria nota
+        saldo_delta: dict[str, int] = {}
+        for item in itens_rateados:
+            t = item["ticker"]
+            q = int(item["quantidade"])
+            if item["tipo_operacao"] == "Compra":
+                saldo_delta[t] = saldo_delta.get(t, 0) + q
+            else:
+                saldo_delta[t] = saldo_delta.get(t, 0) - q
+
+        for ticker, delta in saldo_delta.items():
+            if delta < 0:
+                cur = conn.execute(
+                    "SELECT tipo_operacao, quantidade FROM operacoes WHERE ticker = ? AND data_operacao <= ?",
+                    (ticker, data_op),
+                )
+                saldo_atual = 0
+                for t_row, q_row in cur.fetchall():
+                    saldo_atual += int(round(float(q_row))) if t_row == "Compra" else -int(round(float(q_row)))
+                if saldo_atual + delta < 0:
+                    raise ValueError(
+                        f"Saldo insuficiente para vender {abs(delta)} de {ticker} em {fmt_data_br(data_op)} "
+                        f"(disponível até essa data: {max(saldo_atual, 0)})."
+                    )
+
+        ts = agora_ms().isoformat(timespec="seconds")
+        for item in itens_rateados:
+            obs_final = item.get("observacao", "").strip() or obs_nota.strip()
+            conn.execute(
+                """
+                INSERT INTO operacoes (
+                    data_operacao, numero_nota, ticker, classe, tipo_operacao,
+                    quantidade, preco_unitario, taxas, irrf, observacao, criado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    data_op,
+                    numero_nota.strip(),
+                    item["ticker"],
+                    item["classe"],
+                    item["tipo_operacao"],
+                    int(item["quantidade"]),
+                    float(item["preco_unitario"]),
+                    float(item["taxas_rateadas"]),
+                    float(item["irrf"]),
+                    obs_final,
+                    ts,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def excluir_operacao(db_path: Path, op_id: int) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM operacoes WHERE id = ?", (int(op_id),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def excluir_nota(db_path: Path, numero_nota: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM operacoes WHERE numero_nota = ?", (numero_nota,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def inserir_provento(
+    db_path: Path,
+    data_com: str,
+    data_pg: str,
+    ticker: str,
+    classe: str,
+    tipo_prov: str,
+    valor_por_cota: float,
+    qtd_data_com: int,
+    valor_liq: float,
+    obs: str,
+) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO proventos (
+                data_com, data_pagamento, ticker, classe, tipo_provento,
+                valor_por_cota, qtd_data_com, valor_liquido, observacao, criado_em
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                data_com,
+                data_pg,
+                ticker,
+                classe,
+                tipo_prov,
+                float(valor_por_cota),
+                int(qtd_data_com),
+                float(valor_liq),
+                obs.strip(),
+                agora_ms().isoformat(timespec="seconds"),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def excluir_provento(db_path: Path, prov_id: int) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM proventos WHERE id = ?", (int(prov_id),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def adicionar_watchlist(db_path: Path, tickers: list[str], categoria: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        ts = agora_ms().isoformat(timespec="seconds")
+        for t in tickers:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO watchlist_fundamentalista (ticker, categoria, criado_em)
+                VALUES (?, ?, ?)
+                """,
+                (t, categoria, ts),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def remover_watchlist(db_path: Path, item_id: int) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM watchlist_fundamentalista WHERE id = ?", (int(item_id),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Busca automática de dados fundamentalistas (yfinance / B3)
+# ---------------------------------------------------------------------------
+
+def _pct_yahoo(valor) -> float | None:
+    if valor is None:
+        return None
+    try:
+        v = float(valor)
+        return v * 100.0
+    except (TypeError, ValueError):
+        return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
+    simbolo = f"{normalizar_ticker(ticker)}.SA"
+    dados = {
+        "Ticker": normalizar_ticker(ticker),
+        "Preço": None,
+        "DY 12m": None,
+        "P/L": None,
+        "P/VP": None,
+        "ROE": None,
+        "Margem Líq.": None,
+        "Cresc. Receita": None,
+        "EV/EBITDA": None,
+        "Dív./PL": None,
+        "Últ. Prov.": None,
+        "Mín 52s": None,
+        "Máx 52s": None,
+        "Setor": "—",
+        "Status": "OK",
+    }
+    try:
+        tk = yf.Ticker(simbolo)
+        info = tk.info or {}
+
+        preco = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+        dados["Preço"] = float(preco) if preco is not None else None
+
+        # Dividend Yield: Yahoo às vezes retorna em decimal (0.08) ou já em percentual (8.0)
+        dy_raw = info.get("dividendYield")
+        if dy_raw is not None:
+            dy_f = float(dy_raw)
+            dados["DY 12m"] = dy_f if dy_f > 1.5 else dy_f * 100.0
+
+        dados["P/L"] = float(info["trailingPE"]) if info.get("trailingPE") is not None else None
+        dados["P/VP"] = float(info["priceToBook"]) if info.get("priceToBook") is not None else None
+        dados["ROE"] = _pct_yahoo(info.get("returnOnEquity"))
+        dados["Margem Líq."] = _pct_yahoo(info.get("profitMargins"))
+        dados["Cresc. Receita"] = _pct_yahoo(info.get("revenueGrowth"))
+        dados["EV/EBITDA"] = float(info["enterpriseToEbitda"]) if info.get("enterpriseToEbitda") is not None else None
+        dados["Dív./PL"] = float(info["debtToEquity"]) if info.get("debtToEquity") is not None else None
+        dados["Mín 52s"] = float(info["fiftyTwoWeekLow"]) if info.get("fiftyTwoWeekLow") is not None else None
+        dados["Máx 52s"] = float(info["fiftyTwoWeekHigh"]) if info.get("fiftyTwoWeekHigh") is not None else None
+        dados["Setor"] = info.get("sector") or info.get("industry") or "—"
+
+        if categoria == "fiis":
+            divs = tk.dividends
+            if divs is not None and not divs.empty:
+                dados["Últ. Prov."] = float(divs.iloc[-1])
+                if dados["DY 12m"] is None and dados["Preço"]:
+                    ult_12m = divs.tail(12).sum()
+                    dados["DY 12m"] = float(ult_12m) / dados["Preço"] * 100.0
+
+        if dados["Preço"] is None:
+            dados["Status"] = "Sem cotação"
+    except Exception:
+        dados["Status"] = "Erro na consulta"
+    return dados
+
+
+def render_subaba_fundamentalista(categoria: str, titulo: str, df_ops: pd.DataFrame) -> None:
+    st.markdown(f"#### {titulo}")
+    df_wl = carregar_watchlist(categoria)
+
+    col_add, col_imp, col_upd = st.columns([2, 1.4, 1.1])
+    with col_add:
+        with st.form(f"form_wl_{categoria}", clear_on_submit=True):
+            c_in, c_btn = st.columns([2.2, 1])
+            novo_ticker = c_in.text_input(
+                "Adicionar ticker",
+                placeholder="Ex.: BBAS3, WEGE3, KNSC11",
+                label_visibility="collapsed",
+                key=f"in_wl_{categoria}",
+            )
+            add_btn = c_btn.form_submit_button("➕ Adicionar", width="stretch")
+
+        if add_btn:
+            t_limpo = normalizar_ticker(novo_ticker)
+            if not t_limpo:
+                st.error("Informe um ticker.")
+            else:
+                with st.spinner("Salvando na watchlist..."):
+                    ok, msg = executar_escrita(
+                        lambda p: adicionar_watchlist(p, [t_limpo], categoria),
+                        f"Add watchlist {categoria}: {t_limpo}",
+                    )
+                if ok:
+                    st.session_state["flash_msg"] = ("success", f"{t_limpo} adicionado em {titulo}.")
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+    with col_imp:
+        if st.button("📥 Importar da carteira", key=f"imp_{categoria}", width="stretch"):
+            if df_ops.empty:
+                st.warning("Não há ativos cadastrados nas operações.")
+            else:
+                if categoria == "fiis":
+                    candidatos = sorted(
+                        df_ops[df_ops["classe"].isin(["FII", "Fiagro", "FI-Infra"])]["ticker"]
+                        .unique()
+                        .tolist()
+                    )
+                else:
+                    candidatos = sorted(
+                        df_ops[df_ops["classe"].isin(["Ação", "Unit"])]["ticker"].unique().tolist()
+                    )
+                existentes = set(df_wl["ticker"].tolist()) if not df_wl.empty else set()
+                novos = [t for t in candidatos if t not in existentes]
+                if not novos:
+                    st.info("Todos os ativos elegíveis da carteira já estão nesta lista.")
+                else:
+                    with st.spinner(f"Importando {len(novos)} ativo(s)..."):
+                        ok, msg = executar_escrita(
+                            lambda p: adicionar_watchlist(p, novos, categoria),
+                            f"Importa watchlist {categoria}",
+                        )
+                    if ok:
+                        st.session_state["flash_msg"] = (
+                            "success",
+                            f"Importado(s): {', '.join(novos)}",
+                        )
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+    with col_upd:
+        if st.button("🔄 Atualizar dados", key=f"upd_{categoria}", width="stretch"):
+            buscar_dados_fundamentalistas.clear()
+            st.rerun()
+
+    if df_wl.empty:
+        st.info(
+            "Nenhum ativo cadastrado nesta categoria ainda. Adicione tickers acima ou clique em "
+            "'Importar da carteira'."
+        )
+        return
+
+    with st.spinner(f"Buscando dados automáticos de {titulo}..."):
+        resultados = [buscar_dados_fundamentalistas(t, categoria) for t in df_wl["ticker"].tolist()]
+
+    df_res = pd.DataFrame(resultados)
+
+    if categoria == "dividendos":
+        exib = pd.DataFrame(
+            {
+                "Ticker": df_res["Ticker"],
+                "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "DY 12m": df_res["DY 12m"].map(fmt_pct),
+                "P/L": df_res["P/L"].map(fmt_num),
+                "P/VP": df_res["P/VP"].map(fmt_num),
+                "ROE": df_res["ROE"].map(fmt_pct),
+                "Margem Líq.": df_res["Margem Líq."].map(fmt_pct),
+                "Dív./PL": df_res["Dív./PL"].map(fmt_num),
+                "Setor": df_res["Setor"],
+                "Status": df_res["Status"],
+            }
+        )
+    elif categoria == "crescimento":
+        exib = pd.DataFrame(
+            {
+                "Ticker": df_res["Ticker"],
+                "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "P/L": df_res["P/L"].map(fmt_num),
+                "P/VP": df_res["P/VP"].map(fmt_num),
+                "ROE": df_res["ROE"].map(fmt_pct),
+                "Cresc. Receita": df_res["Cresc. Receita"].map(fmt_pct),
+                "Margem Líq.": df_res["Margem Líq."].map(fmt_pct),
+                "EV/EBITDA": df_res["EV/EBITDA"].map(fmt_num),
+                "Setor": df_res["Setor"],
+                "Status": df_res["Status"],
+            }
+        )
+    else:
+        exib = pd.DataFrame(
+            {
+                "Ticker": df_res["Ticker"],
+                "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "DY 12m": df_res["DY 12m"].map(fmt_pct),
+                "Últ. Prov.": df_res["Últ. Prov."].map(lambda v: fmt_brl(v, 4) if v is not None else "—"),
+                "P/VP": df_res["P/VP"].map(fmt_num),
+                "Mín 52s": df_res["Mín 52s"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "Máx 52s": df_res["Máx 52s"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "Status": df_res["Status"],
+            }
+        )
+
+    st.dataframe(exib, width="stretch", height="content", hide_index=True)
+
+    with st.expander("🗑️ Remover ticker desta lista"):
+        opcoes = {int(r.id): str(r.ticker) for r in df_wl.itertuples(index=False)}
+        id_rem = st.selectbox(
+            "Selecione o ativo",
+            options=list(opcoes.keys()),
+            format_func=lambda k: opcoes[k],
+            key=f"sel_rem_{categoria}",
+        )
+        if st.button("Remover", key=f"btn_rem_{categoria}"):
+            with st.spinner("Removendo..."):
+                ok, msg = executar_escrita(
+                    lambda p: remover_watchlist(p, id_rem),
+                    f"Remove watchlist {categoria}: {opcoes[id_rem]}",
+                )
+            if ok:
+                st.session_state["flash_msg"] = ("success", f"{opcoes[id_rem]} removido de {titulo}.")
+                st.rerun()
+            else:
+                st.error(msg)
+
+
+# ---------------------------------------------------------------------------
+# Interface Principal
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    if not validar_secrets():
+        st.stop()
+
+    if not tela_login():
+        st.stop()
+
+    if not st.session_state.get("db_sincronizado"):
+        with st.spinner("Conectando ao repositório privado de dados..."):
+            ok, msg = baixar_db_github(DB_PATH)
+        if not ok:
+            st.error(msg)
+            if st.button("Tentar novamente"):
+                st.rerun()
+            st.stop()
+        st.session_state["db_sincronizado"] = True
+        if "criado no primeiro lançamento" in msg:
+            st.session_state["flash_msg"] = ("info", msg)
+
+    # Cabeçalho superior limpo com botão Sair no topo direito
+    col_titulo, col_sair = st.columns([8, 1])
+    with col_titulo:
+        st.title("📈 Controle de Investimentos — B3")
+    with col_sair:
+        st.write("")
+        if st.button("🚪 Sair", width="stretch"):
+            for chave in ("autenticado", "db_sincronizado", "github_db_sha", "ultimo_sync", "itens_nota"):
+                st.session_state.pop(chave, None)
+            st.rerun()
+
+    if "flash_msg" in st.session_state:
+        tipo, texto = st.session_state.pop("flash_msg")
+        if tipo == "success":
+            st.success(texto)
+        elif tipo == "info":
+            st.info(texto)
+        else:
+            st.error(texto)
+
+    df_ops = carregar_operacoes()
+    df_prov = carregar_proventos()
+    df_pos = calcular_posicoes(df_ops)
+    df_evol = calcular_evolucao_mensal(df_ops, df_prov)
+    classes_map = mapa_classes_existentes(df_ops)
+
+    aba_resumo, aba_ops, aba_prov, aba_fund, aba_cfg = st.tabs(
+        [
+            "📊 Resumo Mensal",
+            "🧾 Operações (Nota)",
+            "💰 Proventos / Dividendos",
+            "🔎 Análise Fundamentalista",
+            "⚙️ Configurações",
+        ]
+    )
+
+    # --- ABA 1: RESUMO MENSAL ---
+    with aba_resumo:
+        mes_atual = agora_ms().strftime("%Y-%m")
+        if not df_evol.empty:
+            meses_disp = sorted(df_evol["mes_iso"].tolist(), reverse=True)
+            if mes_atual not in meses_disp:
+                meses_disp = [mes_atual] + meses_disp
+        else:
+            meses_disp = [mes_atual]
+
+        mes_sel = st.selectbox(
+            "Mês de referência",
+            options=meses_disp,
+            format_func=fmt_mes,
+            index=0,
+        )
+
+        total_custo = float(df_pos["custo_total"].sum()) if not df_pos.empty else 0.0
+        total_prov_geral = float(df_prov["valor_liquido"].sum()) if not df_prov.empty else 0.0
+
+        aporte_mes = 0.0
+        prov_mes = 0.0
+        if not df_evol.empty:
+            linha_mes = df_evol[df_evol["mes_iso"] == mes_sel]
+            if not linha_mes.empty:
+                aporte_mes = float(linha_mes["aporte_liq"].iloc[0])
+                prov_mes = float(linha_mes["proventos_total"].iloc[0])
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Carteira (Custo)", fmt_brl(total_custo))
+        c2.metric(f"Aportes Líq. ({fmt_mes(mes_sel)})", fmt_brl(aporte_mes))
+        c3.metric(f"Proventos ({fmt_mes(mes_sel)})", fmt_brl(prov_mes))
+        c4.metric("Proventos Acumulados", fmt_brl(total_prov_geral))
+
+        st.subheader("Evolução Mensal — Aportes e Proventos")
+        if df_evol.empty:
+            st.info("Nenhum lançamento cadastrado ainda. Use as abas 'Operações (Nota)' ou 'Proventos' para começar.")
+        else:
+            df_chart = pd.DataFrame(
+                {
+                    "Mês": df_evol["mes_iso"],
+                    "Proventos (R$)": df_evol["proventos_total"],
+                }
+            )
+            st.bar_chart(df_chart, x="Mês", y="Proventos (R$)", width="stretch")
+
+            df_evol_exib = df_evol.sort_values("mes_iso", ascending=False).copy()
+            tabela_evol = pd.DataFrame(
+                {
+                    "Mês": df_evol_exib["Mês"],
+                    "Compras": df_evol_exib["compras"].map(fmt_brl),
+                    "Vendas": df_evol_exib["vendas"].map(fmt_brl),
+                    "IRRF (Dedo-duro)": df_evol_exib["irrf"].map(fmt_brl),
+                    "Aporte Líquido": df_evol_exib["aporte_liq"].map(fmt_brl),
+                    "Dividendos": df_evol_exib["dividendos"].map(fmt_brl),
+                    "JCP": df_evol_exib["jcp"].map(fmt_brl),
+                    "Rendimentos": df_evol_exib["rendimentos"].map(fmt_brl),
+                    "Total Proventos": df_evol_exib["proventos_total"].map(fmt_brl),
+                }
+            )
+            st.dataframe(tabela_evol, width="stretch", height="content", hide_index=True)
+
+        col_esq, col_dir = st.columns(2)
+        with col_esq:
+            st.subheader(f"Proventos por Classe ({fmt_mes(mes_sel)})")
+            sub_p_mes = df_prov[df_prov["mes"] == mes_sel] if not df_prov.empty else pd.DataFrame()
+            if sub_p_mes.empty:
+                st.info("Sem proventos registrados neste mês.")
+            else:
+                grp_classe_p = (
+                    sub_p_mes.groupby("classe", as_index=False)["valor_liquido"]
+                    .sum()
+                    .sort_values("valor_liquido", ascending=False)
+                )
+                total_p_m = float(grp_classe_p["valor_liquido"].sum())
+                grp_classe_p["pct"] = grp_classe_p["valor_liquido"] / total_p_m * 100.0 if total_p_m > 0 else 0.0
+                st.dataframe(
+                    pd.DataFrame(
+                        {
+                            "Classe": grp_classe_p["classe"],
+                            "Valor": grp_classe_p["valor_liquido"].map(fmt_brl),
+                            "% do Mês": grp_classe_p["pct"].map(lambda v: fmt_pct(v, 1)),
+                        }
+                    ),
+                    width="stretch",
+                    height="content",
+                    hide_index=True,
+                )
+
+        with col_dir:
+            st.subheader("Alocação Atual por Classe (Custo)")
+            if df_pos.empty:
+                st.info("Sem posições abertas no momento.")
+            else:
+                grp_classe_a = (
+                    df_pos.groupby("classe", as_index=False)["custo_total"]
+                    .sum()
+                    .sort_values("custo_total", ascending=False)
+                )
+                grp_classe_a["pct"] = grp_classe_a["custo_total"] / total_custo * 100.0 if total_custo > 0 else 0.0
+                st.dataframe(
+                    pd.DataFrame(
+                        {
+                            "Classe": grp_classe_a["classe"],
+                            "Custo Total": grp_classe_a["custo_total"].map(fmt_brl),
+                            "% Carteira": grp_classe_a["pct"].map(lambda v: fmt_pct(v, 1)),
+                        }
+                    ),
+                    width="stretch",
+                    height="content",
+                    hide_index=True,
+                )
+
+        st.subheader("Posição Atual da Carteira")
+        if df_pos.empty:
+            st.info("Cadastre sua primeira nota de corretagem na aba 'Operações (Nota)'.")
+        else:
+            prov_por_ticker: dict[str, float] = {}
+            if not df_prov.empty:
+                grp_pt = df_prov.groupby("ticker", as_index=False)["valor_liquido"].sum()
+                prov_por_ticker = dict(zip(grp_pt["ticker"], grp_pt["valor_liquido"]))
+
+            pos_exib = df_pos.copy()
+            pos_exib["prov_acum"] = pos_exib["ticker"].map(lambda t: prov_por_ticker.get(t, 0.0))
+            pos_exib["pct"] = pos_exib["custo_total"] / total_custo * 100.0 if total_custo > 0 else 0.0
+
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "Ticker": pos_exib["ticker"],
+                        "Classe": pos_exib["classe"],
+                        "Qtd": pos_exib["quantidade"].map(fmt_qtd),
+                        "Preço Médio": pos_exib["preco_medio"].map(fmt_brl),
+                        "Custo Total": pos_exib["custo_total"].map(fmt_brl),
+                        "Proventos Acum.": pos_exib["prov_acum"].map(fmt_brl),
+                        "% Carteira": pos_exib["pct"].map(lambda v: fmt_pct(v, 1)),
+                    }
+                ),
+                width="stretch",
+                height="content",
+                hide_index=True,
+            )
+
+    # --- ABA 2: OPERAÇÕES (NOTA DE CORRETAGEM) ---
+    with aba_ops:
+        st.subheader("Lançar Nota de Corretagem")
+        if "itens_nota" not in st.session_state:
+            st.session_state["itens_nota"] = []
+
+        cn1, cn2, cn3 = st.columns([1.4, 1.2, 1.4])
+        numero_nota = cn1.text_input("Nº da Nota de Corretagem", placeholder="Ex.: 123456")
+        data_nota = cn2.date_input("Data do pregão", value=agora_ms().date(), format="DD/MM/YYYY")
+        taxas_nota = cn3.number_input(
+            "Taxas e emolumentos totais da nota (R$)",
+            min_value=0.0,
+            value=0.0,
+            step=0.01,
+            format="%.2f",
+            help="Valor único que será rateado proporcionalmente entre todos os ativos desta nota.",
+        )
+
+        st.markdown("**Adicionar ativo à nota**")
+        ci1, ci2, ci3, ci4, ci5 = st.columns([1.2, 1.1, 1.0, 1.0, 1.2])
+        item_ticker = ci1.text_input("Ticker", placeholder="Ex.: PETR4", key="nota_ticker")
+        item_classe = ci2.selectbox("Classe", CLASSES_B3, key="nota_classe")
+        item_tipo = ci3.selectbox("Operação", ["Compra", "Venda"], key="nota_tipo")
+        item_qtd = ci4.number_input("Quantidade (inteira)", min_value=1, value=1, step=1, format="%d", key="nota_qtd")
+        item_preco = ci5.number_input("Preço unit. (R$)", min_value=0.01, value=10.00, step=0.01, format="%.2f", key="nota_preco")
+
+        item_irrf = 0.0
+        if item_tipo == "Venda":
+            item_irrf = st.number_input(
+                "IRRF / Imposto dedo-duro desta venda (R$)",
+                min_value=0.0,
+                value=0.0,
+                step=0.01,
+                format="%.2f",
+                key="nota_irrf",
+            )
+
+        if st.button("➕ Adicionar item na nota"):
+            t_limpo = normalizar_ticker(item_ticker)
+            if not t_limpo:
+                st.error("Informe o ticker do ativo.")
+            else:
+                st.session_state["itens_nota"].append(
+                    {
+                        "ticker": t_limpo,
+                        "classe": item_classe,
+                        "tipo_operacao": item_tipo,
+                        "quantidade": int(item_qtd),
+                        "preco_unitario": float(item_preco),
+                        "irrf": float(item_irrf) if item_tipo == "Venda" else 0.0,
+                    }
+                )
+                st.rerun()
+
+        if st.session_state["itens_nota"]:
+            st.markdown("**Prévia da Nota (com rateio automático de taxas)**")
+            previa = ratear_taxas_itens(st.session_state["itens_nota"], taxas_nota)
+            df_previa = pd.DataFrame(previa)
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "#": range(1, len(df_previa) + 1),
+                        "Ticker": df_previa["ticker"],
+                        "Classe": df_previa["classe"],
+                        "Operação": df_previa["tipo_operacao"],
+                        "Qtd": df_previa["quantidade"].map(fmt_qtd),
+                        "Preço Unit.": df_previa["preco_unitario"].map(fmt_brl),
+                        "Valor Bruto": df_previa["valor_bruto"].map(fmt_brl),
+                        "Taxas Rateadas": df_previa["taxas_rateadas"].map(lambda v: fmt_brl(v, 4)),
+                        "IRRF": df_previa["irrf"].map(fmt_brl),
+                        "Preço Efetivo": df_previa["custo_unit_efetivo"].map(lambda v: fmt_brl(v, 4)),
+                        "Total Líquido": df_previa["valor_liquido"].map(fmt_brl),
+                    }
+                ),
+                width="stretch",
+                height="content",
+                hide_index=True,
+            )
+
+            obs_nota = st.text_input("Observação da nota (opcional)", key="nota_obs")
+            cb1, cb2 = st.columns([2, 1])
+            if cb1.button("💾 Salvar Nota de Corretagem", type="primary", width="stretch"):
+                if not numero_nota.strip():
+                    st.error("Informe o número da nota de corretagem.")
+                else:
+                    with st.spinner("Salvando nota e sincronizando com o GitHub..."):
+                        ok, msg = executar_escrita(
+                            lambda path: inserir_nota_corretagem(
+                                path,
+                                numero_nota,
+                                data_nota.strftime("%Y-%m-%d"),
+                                previa,
+                                obs_nota,
+                            ),
+                            f"Nota {numero_nota.strip()} ({data_nota.strftime('%Y-%m-%d')})",
+                        )
+                    if ok:
+                        st.session_state["itens_nota"] = []
+                        st.session_state["flash_msg"] = (
+                            "success",
+                            f"Nota {numero_nota.strip()} salva com {len(previa)} item(ns)! {msg}",
+                        )
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+            if cb2.button("🧹 Limpar itens da nota", width="stretch"):
+                st.session_state["itens_nota"] = []
+                st.rerun()
+
+        st.divider()
+        st.subheader("Histórico de Operações")
+        if df_ops.empty:
+            st.info("Nenhuma operação registrada ainda.")
+        else:
+            ops_desc = df_ops.sort_values(["data_operacao", "id"], ascending=False).copy()
+            ops_desc["total"] = (
+                ops_desc["quantidade"] * ops_desc["preco_unitario"]
+                + ops_desc.apply(
+                    lambda r: r["taxas"] if r["tipo_operacao"] == "Compra" else -(r["taxas"] + r["irrf"]),
+                    axis=1,
+                )
+            )
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "ID": ops_desc["id"],
+                        "Nota": ops_desc["numero_nota"].replace("", "—"),
+                        "Data": ops_desc["data_operacao"].map(fmt_data_br),
+                        "Ticker": ops_desc["ticker"],
+                        "Classe": ops_desc["classe"],
+                        "Tipo": ops_desc["tipo_operacao"],
+                        "Qtd": ops_desc["quantidade"].map(fmt_qtd),
+                        "Preço Unit.": ops_desc["preco_unitario"].map(fmt_brl),
+                        "Taxas Rateadas": ops_desc["taxas"].map(lambda v: fmt_brl(v, 4)),
+                        "IRRF": ops_desc["irrf"].map(fmt_brl),
+                        "Total Líquido": ops_desc["total"].map(fmt_brl),
+                        "Obs.": ops_desc["observacao"],
+                    }
+                ),
+                width="stretch",
+                height="content",
+                hide_index=True,
+            )
+
+            with st.expander("🗑️ Excluir operação ou nota inteira"):
+                modo_del = st.radio(
+                    "O que deseja remover?",
+                    ["Apenas uma operação", "Nota de corretagem inteira"],
+                    horizontal=True,
+                )
+                if modo_del == "Apenas uma operação":
+                    opcoes_op = {
+                        int(r.id): (
+                            f"ID {int(r.id)} | Nota {r.numero_nota or '—'} | {fmt_data_br(r.data_operacao)} | "
+                            f"{r.tipo_operacao} {fmt_qtd(r.quantidade)} {r.ticker}"
+                        )
+                        for r in ops_desc.itertuples(index=False)
+                    }
+                    id_excluir = st.selectbox(
+                        "Selecione a operação",
+                        options=list(opcoes_op.keys()),
+                        format_func=lambda k: opcoes_op[k],
+                    )
+                    if st.button("Confirmar exclusão da operação"):
+                        with st.spinner("Excluindo e sincronizando..."):
+                            ok, msg = executar_escrita(
+                                lambda path: excluir_operacao(path, id_excluir),
+                                f"Remove operacao ID {id_excluir}",
+                            )
+                        if ok:
+                            st.session_state["flash_msg"] = ("success", f"Operação ID {id_excluir} removida.")
+                            st.rerun()
+                        else:
+                            st.error(msg)
+                else:
+                    notas = sorted([n for n in ops_desc["numero_nota"].unique().tolist() if n.strip()], reverse=True)
+                    if not notas:
+                        st.info("Não há notas numeradas para excluir.")
+                    else:
+                        nota_sel = st.selectbox("Selecione o número da nota", notas)
+                        if st.button("Confirmar exclusão da nota inteira"):
+                            with st.spinner("Excluindo nota e sincronizando..."):
+                                ok, msg = executar_escrita(
+                                    lambda path: excluir_nota(path, nota_sel),
+                                    f"Remove nota {nota_sel}",
+                                )
+                            if ok:
+                                st.session_state["flash_msg"] = ("success", f"Nota {nota_sel} removida.")
+                                st.rerun()
+                            else:
+                                st.error(msg)
+
+    # --- ABA 3: PROVENTOS / DIVIDENDOS ---
+    with aba_prov:
+        st.subheader("Registrar Provento / Dividendo")
+        tickers_carteira = sorted(df_ops["ticker"].unique().tolist()) if not df_ops.empty else []
+
+        cp1, cp2, cp3 = st.columns([1.2, 1.1, 1.1])
+        opcoes_tk = tickers_carteira + ["Outro (digitar)"]
+        sel_tk = cp1.selectbox("Ativo", opcoes_tk, key="prov_tk_sel")
+        if sel_tk == "Outro (digitar)":
+            ticker_prov = normalizar_ticker(cp1.text_input("Digite o ticker", key="prov_tk_manual"))
+        else:
+            ticker_prov = sel_tk
+
+        data_com = cp2.date_input("Data COM", value=agora_ms().date(), format="DD/MM/YYYY", key="prov_data_com")
+        data_pg = cp3.date_input("Data de pagamento", value=agora_ms().date(), format="DD/MM/YYYY", key="prov_data_pg")
+
+        qtd_com = quantidade_na_data(df_ops, ticker_prov, data_com.strftime("%Y-%m-%d")) if ticker_prov else 0
+
+        if ticker_prov:
+            if qtd_com > 0:
+                st.info(
+                    f"📌 Quantidade de **{ticker_prov}** em carteira na **Data COM ({data_com.strftime('%d/%m/%Y')})**: "
+                    f"**{fmt_qtd(qtd_com)} cota(s)/ação(ões)**"
+                )
+            else:
+                st.warning(
+                    f"Nenhum saldo de **{ticker_prov}** encontrado até a Data COM ({data_com.strftime('%d/%m/%Y')})."
+                )
+
+        cp4, cp5, cp6 = st.columns([1.1, 1.2, 1.1])
+        classe_default = classes_map.get(ticker_prov, CLASSES_B3[0])
+        idx_classe = CLASSES_B3.index(classe_default) if classe_default in CLASSES_B3 else 0
+        classe_p = cp4.selectbox("Classe", CLASSES_B3, index=idx_classe, key="prov_classe")
+        tipo_p = cp5.selectbox("Tipo de provento", TIPOS_PROVENTO, key="prov_tipo")
+        valor_cota = cp6.number_input(
+            "Valor líquido por ação/cota (R$)",
+            min_value=0.0,
+            value=0.0,
+            step=0.0001,
+            format="%.4f",
+            key="prov_val_cota",
+        )
+
+        total_calc = float(valor_cota) * int(qtd_com)
+        st.metric(
+            "Total líquido calculado (Valor por cota × Qtd na Data COM)",
+            fmt_brl(total_calc),
+            help=f"{fmt_brl(valor_cota, 4)} × {fmt_qtd(qtd_com)}",
+        )
+
+        obs_p = st.text_input("Observação (opcional)", key="prov_obs")
+        if st.button("💾 Salvar provento", type="primary"):
+            if not ticker_prov:
+                st.error("Selecione ou informe o ticker do ativo.")
+            elif qtd_com <= 0:
+                st.error("Não é possível calcular o provento com quantidade 0 na Data COM.")
+            elif valor_cota <= 0:
+                st.error("Informe um valor líquido por ação/cota maior que zero.")
+            else:
+                with st.spinner("Salvando e sincronizando com o GitHub..."):
+                    ok, msg = executar_escrita(
+                        lambda path: inserir_provento(
+                            path,
+                            data_com.strftime("%Y-%m-%d"),
+                            data_pg.strftime("%Y-%m-%d"),
+                            ticker_prov,
+                            classe_p,
+                            tipo_p,
+                            valor_cota,
+                            qtd_com,
+                            total_calc,
+                            obs_p,
+                        ),
+                        f"Provento {ticker_prov} (COM {data_com.strftime('%Y-%m-%d')})",
+                    )
+                if ok:
+                    st.session_state["flash_msg"] = (
+                        "success",
+                        f"Provento de {fmt_brl(total_calc)} ({fmt_qtd(qtd_com)} × {fmt_brl(valor_cota, 4)}) salvo!",
+                    )
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+        st.divider()
+        st.subheader("Histórico de Proventos")
+        if df_prov.empty:
+            st.info("Nenhum provento registrado ainda.")
+        else:
+            prov_desc = df_prov.sort_values(["data_pagamento", "id"], ascending=False).copy()
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "ID": prov_desc["id"],
+                        "Data COM": prov_desc["data_com"].map(fmt_data_br),
+                        "Data Pagamento": prov_desc["data_pagamento"].map(fmt_data_br),
+                        "Ticker": prov_desc["ticker"],
+                        "Classe": prov_desc["classe"],
+                        "Tipo": prov_desc["tipo_provento"],
+                        "Qtd COM": prov_desc["qtd_data_com"].map(fmt_qtd),
+                        "Valor/Cota": prov_desc["valor_por_cota"].map(lambda v: fmt_brl(v, 4)),
+                        "Total Líquido": prov_desc["valor_liquido"].map(fmt_brl),
+                        "Obs.": prov_desc["observacao"],
+                    }
+                ),
+                width="stretch",
+                height="content",
+                hide_index=True,
+            )
+
+            with st.expander("🗑️ Excluir um provento"):
+                opcoes_p = {
+                    int(r.id): (
+                        f"ID {int(r.id)} | COM {fmt_data_br(r.data_com)} | Pg {fmt_data_br(r.data_pagamento)} | "
+                        f"{r.ticker} ({fmt_brl(r.valor_liquido)})"
+                    )
+                    for r in prov_desc.itertuples(index=False)
+                }
+                id_prov_excluir = st.selectbox(
+                    "Selecione o provento para remover",
+                    options=list(opcoes_p.keys()),
+                    format_func=lambda k: opcoes_p[k],
+                )
+                if st.button("Confirmar exclusão do provento"):
+                    with st.spinner("Excluindo e sincronizando..."):
+                        ok, msg = executar_escrita(
+                            lambda path: excluir_provento(path, id_prov_excluir),
+                            f"Remove provento ID {id_prov_excluir}",
+                        )
+                    if ok:
+                        st.session_state["flash_msg"] = ("success", f"Provento ID {id_prov_excluir} removido.")
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+    # --- ABA 4: ANÁLISE FUNDAMENTALISTA ---
+    with aba_fund:
+        st.subheader("Análise Fundamentalista Automática (B3)")
+        st.caption(
+            "Dados puxados automaticamente do Yahoo Finance (`.SA`) com cache de 30 minutos. "
+            "Indicadores não disponibilizados pela fonte aparecem como `—`."
+        )
+        sub_div, sub_cresc, sub_fiis = st.tabs(
+            ["💵 Ações de Dividendos", "🚀 Ações de Crescimento", "🏢 FIIs / Fiagros"]
+        )
+        with sub_div:
+            render_subaba_fundamentalista("dividendos", "Ações de Dividendos", df_ops)
+        with sub_cresc:
+            render_subaba_fundamentalista("crescimento", "Ações de Crescimento", df_ops)
+        with sub_fiis:
+            render_subaba_fundamentalista("fiis", "FIIs / Fiagros", df_ops)
+
+    # --- ABA 5: CONFIGURAÇÕES ---
+    with aba_cfg:
+        st.subheader("Configurações e Sincronização")
+        sync_label = st.session_state.get("ultimo_sync", "—")
+        tem_arquivo = st.session_state.get("github_db_sha") is not None
+
+        st.write(f"**Status do banco remoto:** {'Conectado' if tem_arquivo else 'Aguardando 1º registro'}")
+        st.write(f"**Última sincronização:** {sync_label}")
+        st.write(f"**Repositório de dados:** `{st.secrets['GITHUB_REPO']}`")
+
+        cc1, cc2 = st.columns(2)
+        with cc1:
+            if st.button("🔄 Sincronizar do GitHub", width="stretch"):
+                with st.spinner("Baixando versão mais recente..."):
+                    ok, msg = baixar_db_github(DB_PATH)
+                st.session_state["flash_msg"] = ("success" if ok else "error", msg)
+                st.rerun()
+
+        with cc2:
+            if DB_PATH.exists():
+                st.download_button(
+                    "⬇️ Baixar backup (.db)",
+                    data=DB_PATH.read_bytes(),
+                    file_name=f"investimentos_{agora_ms().strftime('%Y-%m-%d')}.db",
+                    mime="application/octet-stream",
+                    width="stretch",
+                )
+
+
+if __name__ == "__main__":
+    main()
