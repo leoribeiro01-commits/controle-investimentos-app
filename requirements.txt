@@ -1,3 +1,9 @@
 streamlit==1.68.0
 pandas
 requests
+numpy
+plotly
+beautifulsoup4
+lxml
+html5lib
+yfinance
