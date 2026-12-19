@@ -2,7 +2,7 @@ import base64
 import hmac
 import sqlite3
 import tempfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -79,6 +79,7 @@ REQUIRED_SECRETS = (
     "APP_PASSWORD",
 )
 
+BOLSAI_BASE_URL = "https://api.usebolsai.com/api/v1"
 DB_PATH = Path(tempfile.gettempdir()) / "controle_investimentos_b3.db"
 
 
@@ -680,7 +681,6 @@ def inserir_nota_corretagem(
 ) -> None:
     conn = sqlite3.connect(db_path)
     try:
-        # Valida saldos para vendas considerando compras anteriores e itens da própria nota
         saldo_delta: dict[str, int] = {}
         for item in itens_rateados:
             t = item["ticker"]
@@ -827,24 +827,71 @@ def remover_watchlist(db_path: Path, item_id: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Busca automática de dados fundamentalistas (yfinance / B3)
+# Busca automática de dados fundamentalistas (bolsai + fallback yfinance)
 # ---------------------------------------------------------------------------
 
 def _pct_yahoo(valor) -> float | None:
     if valor is None:
         return None
     try:
-        v = float(valor)
-        return v * 100.0
+        return float(valor) * 100.0
     except (TypeError, ValueError):
         return None
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+def _bolsai_key() -> str:
+    try:
+        return str(st.secrets.get("BOLSAI_API_KEY", "")).strip()
+    except Exception:
+        return ""
+
+
+def _primeiro_num(d: dict, *chaves) -> float | None:
+    for k in chaves:
+        v = d.get(k)
+        if v is not None and v != "":
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _primeiro_txt(d: dict, *chaves) -> str | None:
+    for k in chaves:
+        v = d.get(k)
+        if v is not None and str(v).strip() not in ("", "None"):
+            return str(v).strip()
+    return None
+
+
+def _bolsai_get(endpoint: str) -> tuple[dict | None, int | None]:
+    api_key = _bolsai_key()
+    if not api_key:
+        return None, None
+    try:
+        resp = requests.get(
+            f"{BOLSAI_BASE_URL}{endpoint}",
+            headers={"X-API-Key": api_key, "Accept": "application/json"},
+            timeout=15,
+        )
+        rem = resp.headers.get("X-RateLimit-Remaining")
+        if rem is not None:
+            st.session_state["bolsai_remaining"] = rem
+        if resp.status_code == 200:
+            payload = resp.json()
+            return (payload if isinstance(payload, dict) else None), 200
+        return None, resp.status_code
+    except requests.RequestException:
+        return None, None
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
 def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
-    simbolo = f"{normalizar_ticker(ticker)}.SA"
+    tk_norm = normalizar_ticker(ticker)
+    simbolo = f"{tk_norm}.SA"
     dados = {
-        "Ticker": normalizar_ticker(ticker),
+        "Ticker": tk_norm,
         "Preço": None,
         "DY 12m": None,
         "P/L": None,
@@ -858,44 +905,153 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
         "Mín 52s": None,
         "Máx 52s": None,
         "Setor": "—",
+        "Fonte": "—",
         "Status": "OK",
     }
-    try:
-        tk = yf.Ticker(simbolo)
-        info = tk.info or {}
 
-        preco = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
-        dados["Preço"] = float(preco) if preco is not None else None
+    fontes = []
 
-        # Dividend Yield: Yahoo às vezes retorna em decimal (0.08) ou já em percentual (8.0)
-        dy_raw = info.get("dividendYield")
-        if dy_raw is not None:
-            dy_f = float(dy_raw)
-            dados["DY 12m"] = dy_f if dy_f > 1.5 else dy_f * 100.0
-
-        dados["P/L"] = float(info["trailingPE"]) if info.get("trailingPE") is not None else None
-        dados["P/VP"] = float(info["priceToBook"]) if info.get("priceToBook") is not None else None
-        dados["ROE"] = _pct_yahoo(info.get("returnOnEquity"))
-        dados["Margem Líq."] = _pct_yahoo(info.get("profitMargins"))
-        dados["Cresc. Receita"] = _pct_yahoo(info.get("revenueGrowth"))
-        dados["EV/EBITDA"] = float(info["enterpriseToEbitda"]) if info.get("enterpriseToEbitda") is not None else None
-        dados["Dív./PL"] = float(info["debtToEquity"]) if info.get("debtToEquity") is not None else None
-        dados["Mín 52s"] = float(info["fiftyTwoWeekLow"]) if info.get("fiftyTwoWeekLow") is not None else None
-        dados["Máx 52s"] = float(info["fiftyTwoWeekHigh"]) if info.get("fiftyTwoWeekHigh") is not None else None
-        dados["Setor"] = info.get("sector") or info.get("industry") or "—"
-
+    # 1) Fonte principal: bolsai
+    if _bolsai_key():
         if categoria == "fiis":
-            divs = tk.dividends
-            if divs is not None and not divs.empty:
-                dados["Últ. Prov."] = float(divs.iloc[-1])
-                if dados["DY 12m"] is None and dados["Preço"]:
-                    ult_12m = divs.tail(12).sum()
-                    dados["DY 12m"] = float(ult_12m) / dados["Preço"] * 100.0
+            fii_data, st_fii = _bolsai_get(f"/fiis/{tk_norm}")
+            if fii_data:
+                dados["Preço"] = _primeiro_num(fii_data, "close_price", "price", "close")
+                dy = _primeiro_num(fii_data, "dividend_yield_ttm", "dy_12m", "dividend_yield", "dy")
+                if dy is not None:
+                    dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
+                dados["P/VP"] = _primeiro_num(fii_data, "pvp", "p_vp", "price_to_book")
+                dados["Últ. Prov."] = _primeiro_num(fii_data, "last_dividend", "ultimo_rendimento", "last_distribution")
+                dados["Mín 52s"] = _primeiro_num(fii_data, "low_52w", "min_52w")
+                dados["Máx 52s"] = _primeiro_num(fii_data, "high_52w", "max_52w")
+                seg = _primeiro_txt(fii_data, "segment", "segmento", "sector")
+                if seg:
+                    dados["Setor"] = seg
+                fontes.append("bolsai")
+            elif st_fii == 429:
+                dados["Status"] = "Cota bolsai (429)"
+        else:
+            fund_data, st_fund = _bolsai_get(f"/fundamentals/{tk_norm}")
+            if fund_data:
+                dados["Preço"] = _primeiro_num(fund_data, "close_price", "price", "close")
+                dados["P/L"] = _primeiro_num(fund_data, "pl", "p_l", "pe_ratio", "trailing_pe")
+                dados["P/VP"] = _primeiro_num(fund_data, "pvp", "p_vp", "pb_ratio")
+                dy = _primeiro_num(fund_data, "dividend_yield", "dy", "dy_12m")
+                if dy is not None:
+                    dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
+                roe = _primeiro_num(fund_data, "roe")
+                if roe is not None:
+                    dados["ROE"] = roe * 100.0 if -1.0 < roe < 1.0 else roe
+                ml = _primeiro_num(fund_data, "margem_liquida", "net_margin")
+                if ml is not None:
+                    dados["Margem Líq."] = ml * 100.0 if -1.0 < ml < 1.0 else ml
+                cr = _primeiro_num(fund_data, "crescimento_receita", "revenue_growth")
+                if cr is not None:
+                    dados["Cresc. Receita"] = cr * 100.0 if -1.0 < cr < 1.0 else cr
+                dados["EV/EBITDA"] = _primeiro_num(fund_data, "ev_ebitda")
+                dados["Dív./PL"] = _primeiro_num(fund_data, "divida_liquida_pl", "net_debt_equity", "debt_to_equity")
+                seg = _primeiro_txt(fund_data, "sector", "setor", "segment")
+                if seg:
+                    dados["Setor"] = seg
+                fontes.append("bolsai")
+            elif st_fund == 429:
+                dados["Status"] = "Cota bolsai (429)"
 
-        if dados["Preço"] is None:
-            dados["Status"] = "Sem cotação"
-    except Exception:
-        dados["Status"] = "Erro na consulta"
+            # Completa preço de fechamento se /fundamentals não trouxe
+            if dados["Preço"] is None and st_fund != 429:
+                quote_data, _ = _bolsai_get(f"/stocks/{tk_norm}/quote")
+                if quote_data:
+                    dados["Preço"] = _primeiro_num(quote_data, "close", "close_price", "price")
+                    if "bolsai" not in fontes:
+                        fontes.append("bolsai")
+
+    # 2) Fallback: completa apenas as lacunas com yfinance
+    campos_faltando = (
+        dados["Preço"] is None
+        or dados["P/VP"] is None
+        or dados["DY 12m"] is None
+        or (categoria == "fiis" and (dados["Últ. Prov."] is None or dados["Mín 52s"] is None or dados["Máx 52s"] is None))
+        or (categoria != "fiis" and (dados["P/L"] is None or dados["ROE"] is None or dados["Margem Líq."] is None))
+    )
+
+    if campos_faltando:
+        try:
+            tk = yf.Ticker(simbolo)
+            info = tk.info or {}
+            usou_yf = False
+
+            if dados["Preço"] is None:
+                p = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+                if p is not None:
+                    dados["Preço"] = float(p)
+                    usou_yf = True
+
+            if dados["DY 12m"] is None and info.get("dividendYield") is not None:
+                dy_f = float(info["dividendYield"])
+                dados["DY 12m"] = dy_f if dy_f > 1.5 else dy_f * 100.0
+                usou_yf = True
+
+            if dados["P/L"] is None and info.get("trailingPE") is not None:
+                dados["P/L"] = float(info["trailingPE"])
+                usou_yf = True
+
+            if dados["P/VP"] is None and info.get("priceToBook") is not None:
+                dados["P/VP"] = float(info["priceToBook"])
+                usou_yf = True
+
+            if dados["ROE"] is None and info.get("returnOnEquity") is not None:
+                dados["ROE"] = _pct_yahoo(info.get("returnOnEquity"))
+                usou_yf = True
+
+            if dados["Margem Líq."] is None and info.get("profitMargins") is not None:
+                dados["Margem Líq."] = _pct_yahoo(info.get("profitMargins"))
+                usou_yf = True
+
+            if dados["Cresc. Receita"] is None and info.get("revenueGrowth") is not None:
+                dados["Cresc. Receita"] = _pct_yahoo(info.get("revenueGrowth"))
+                usou_yf = True
+
+            if dados["EV/EBITDA"] is None and info.get("enterpriseToEbitda") is not None:
+                dados["EV/EBITDA"] = float(info["enterpriseToEbitda"])
+                usou_yf = True
+
+            if dados["Dív./PL"] is None and info.get("debtToEquity") is not None:
+                dados["Dív./PL"] = float(info["debtToEquity"])
+                usou_yf = True
+
+            if dados["Mín 52s"] is None and info.get("fiftyTwoWeekLow") is not None:
+                dados["Mín 52s"] = float(info["fiftyTwoWeekLow"])
+                usou_yf = True
+
+            if dados["Máx 52s"] is None and info.get("fiftyTwoWeekHigh") is not None:
+                dados["Máx 52s"] = float(info["fiftyTwoWeekHigh"])
+                usou_yf = True
+
+            if dados["Setor"] == "—":
+                setor_yf = info.get("sector") or info.get("industry")
+                if setor_yf:
+                    dados["Setor"] = setor_yf
+
+            if categoria == "fiis" and (dados["Últ. Prov."] is None or dados["DY 12m"] is None):
+                divs = tk.dividends
+                if divs is not None and not divs.empty:
+                    if dados["Últ. Prov."] is None:
+                        dados["Últ. Prov."] = float(divs.iloc[-1])
+                        usou_yf = True
+                    if dados["DY 12m"] is None and dados["Preço"]:
+                        ult_12m = divs.tail(12).sum()
+                        dados["DY 12m"] = float(ult_12m) / dados["Preço"] * 100.0
+                        usou_yf = True
+
+            if usou_yf:
+                fontes.append("yfinance")
+        except Exception:
+            if not fontes:
+                dados["Status"] = "Erro na consulta"
+
+    dados["Fonte"] = " + ".join(fontes) if fontes else "—"
+    if dados["Preço"] is None and dados["Status"] == "OK":
+        dados["Status"] = "Sem cotação"
     return dados
 
 
@@ -994,6 +1150,7 @@ def render_subaba_fundamentalista(categoria: str, titulo: str, df_ops: pd.DataFr
                 "Margem Líq.": df_res["Margem Líq."].map(fmt_pct),
                 "Dív./PL": df_res["Dív./PL"].map(fmt_num),
                 "Setor": df_res["Setor"],
+                "Fonte": df_res["Fonte"],
                 "Status": df_res["Status"],
             }
         )
@@ -1009,6 +1166,7 @@ def render_subaba_fundamentalista(categoria: str, titulo: str, df_ops: pd.DataFr
                 "Margem Líq.": df_res["Margem Líq."].map(fmt_pct),
                 "EV/EBITDA": df_res["EV/EBITDA"].map(fmt_num),
                 "Setor": df_res["Setor"],
+                "Fonte": df_res["Fonte"],
                 "Status": df_res["Status"],
             }
         )
@@ -1022,6 +1180,7 @@ def render_subaba_fundamentalista(categoria: str, titulo: str, df_ops: pd.DataFr
                 "P/VP": df_res["P/VP"].map(fmt_num),
                 "Mín 52s": df_res["Mín 52s"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "Máx 52s": df_res["Máx 52s"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "Fonte": df_res["Fonte"],
                 "Status": df_res["Status"],
             }
         )
@@ -1583,8 +1742,8 @@ def main() -> None:
     with aba_fund:
         st.subheader("Análise Fundamentalista Automática (B3)")
         st.caption(
-            "Dados puxados automaticamente do Yahoo Finance (`.SA`) com cache de 30 minutos. "
-            "Indicadores não disponibilizados pela fonte aparecem como `—`."
+            "Fonte principal: **bolsai** (cache de 6 horas para economizar cota gratuita). "
+            "Complemento automático via **Yahoo Finance (`.SA`)** para lacunas."
         )
         sub_div, sub_cresc, sub_fiis = st.tabs(
             ["💵 Ações de Dividendos", "🚀 Ações de Crescimento", "🏢 FIIs / Fiagros"]
@@ -1601,10 +1760,16 @@ def main() -> None:
         st.subheader("Configurações e Sincronização")
         sync_label = st.session_state.get("ultimo_sync", "—")
         tem_arquivo = st.session_state.get("github_db_sha") is not None
+        bolsai_status = "Configurada" if _bolsai_key() else "Não configurada (usando apenas yfinance)"
+        bolsai_rem = st.session_state.get("bolsai_remaining")
 
         st.write(f"**Status do banco remoto:** {'Conectado' if tem_arquivo else 'Aguardando 1º registro'}")
         st.write(f"**Última sincronização:** {sync_label}")
         st.write(f"**Repositório de dados:** `{st.secrets['GITHUB_REPO']}`")
+        st.write(
+            f"**API bolsai:** {bolsai_status}"
+            + (f" — Cota restante: `{bolsai_rem}`" if bolsai_rem is not None else "")
+        )
 
         cc1, cc2 = st.columns(2)
         with cc1:
