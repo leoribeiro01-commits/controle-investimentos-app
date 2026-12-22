@@ -1,8 +1,10 @@
 import base64
 import hmac
 import io
+import re
 import sqlite3
 import tempfile
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -141,6 +143,27 @@ def fmt_data_br(iso_str: str) -> str:
 
 def normalizar_ticker(valor: str) -> str:
     return valor.strip().upper().replace(" ", "").replace(".SA", "")
+
+
+def _normalizar_chave_col(texto: str) -> str:
+    sem_acento = "".join(
+        c for c in unicodedata.normalize("NFKD", str(texto)) if not unicodedata.combining(c)
+    )
+    return re.sub(r"[^a-z0-9]", "", sem_acento.lower())
+
+
+def _achar_coluna(colunas: list[str], candidatos: list[str], substrings: list[tuple[str, ...]] = None) -> str | None:
+    mapa = {_normalizar_chave_col(c): c for c in colunas}
+    for cand in candidatos:
+        chave = _normalizar_chave_col(cand)
+        if chave in mapa:
+            return mapa[chave]
+    if substrings:
+        for norm_c, orig_c in mapa.items():
+            for grupo in substrings:
+                if all(tok in norm_c for tok in grupo):
+                    return orig_c
+    return None
 
 
 def validar_secrets() -> bool:
@@ -891,29 +914,52 @@ def carregar_fundamentus_acoes() -> dict[str, dict]:
         resp = requests.get(FUNDAMENTUS_ACOES_URL, headers=FUNDAMENTUS_HEADERS, timeout=20)
         if resp.status_code != 200:
             return {}
+        if not resp.encoding or resp.encoding.lower() in ("ascii", "iso-8859-1"):
+            resp.encoding = resp.apparent_encoding or "iso-8859-1"
         tabelas = pd.read_html(io.StringIO(resp.text), decimal=",", thousands=".")
         if not tabelas:
             return {}
         df = tabelas[0].copy()
-        df.columns = [str(c).strip() for c in df.columns]
-        if "Papel" not in df.columns:
+        cols = [str(c).strip() for c in df.columns]
+        df.columns = cols
+
+        col_papel = _achar_coluna(cols, ["Papel"], [("papel",)])
+        if not col_papel:
             return {}
+
+        col_preco = _achar_coluna(cols, ["Cotação", "Cotacao"], [("cota",)])
+        col_pl = _achar_coluna(cols, ["P/L"])
+        col_pvp = _achar_coluna(cols, ["P/VP"])
+        col_dy = _achar_coluna(cols, ["Div.Yield", "Div Yield"], [("div", "yield")])
+        col_roe = _achar_coluna(cols, ["ROE"])
+        col_ml = _achar_coluna(cols, ["Mrg. Líq.", "Mrg Líq.", "Mrg.Liq."], [("mrg", "liq")])
+        col_ev = _achar_coluna(cols, ["EV/EBITDA"])
+        col_dpl = _achar_coluna(
+            cols,
+            ["Dív.Brut/ Patrim.", "Div.Brut/ Patrim.", "Dív.Brut/Patrim.", "Dív.Bruta/ Patrim."],
+            [("div", "patrim"), ("div", "brut")],
+        )
+        col_cresc = _achar_coluna(
+            cols,
+            ["Cresc. Rec.5a", "Cresc. Rec. 5a", "Cresc.Rec.5a"],
+            [("cresc", "rec")],
+        )
 
         resultado: dict[str, dict] = {}
         for _, r in df.iterrows():
-            tk = normalizar_ticker(str(r.get("Papel", "")))
+            tk = normalizar_ticker(str(r.get(col_papel, "")))
             if not tk:
                 continue
             resultado[tk] = {
-                "Preço": _parse_num_br(r.get("Cotação")),
-                "P/L": _parse_num_br(r.get("P/L")),
-                "P/VP": _parse_num_br(r.get("P/VP")),
-                "DY 12m": _parse_num_br(r.get("Div.Yield")),
-                "ROE": _parse_num_br(r.get("ROE")),
-                "Margem Líq.": _parse_num_br(r.get("Mrg. Líq.")),
-                "EV/EBITDA": _parse_num_br(r.get("EV/EBITDA")),
-                "Dív./PL": _parse_num_br(r.get("Dív.Brut/ Patrim.")),
-                "Cresc. Receita": _parse_num_br(r.get("Cresc. Rec.5a")),
+                "Preço": _parse_num_br(r.get(col_preco)) if col_preco else None,
+                "P/L": _parse_num_br(r.get(col_pl)) if col_pl else None,
+                "P/VP": _parse_num_br(r.get(col_pvp)) if col_pvp else None,
+                "DY 12m": _parse_num_br(r.get(col_dy)) if col_dy else None,
+                "ROE": _parse_num_br(r.get(col_roe)) if col_roe else None,
+                "Margem Líq.": _parse_num_br(r.get(col_ml)) if col_ml else None,
+                "EV/EBITDA": _parse_num_br(r.get(col_ev)) if col_ev else None,
+                "Dív./PL": _parse_num_br(r.get(col_dpl)) if col_dpl else None,
+                "Cresc. Receita": _parse_num_br(r.get(col_cresc)) if col_cresc else None,
             }
         return resultado
     except Exception:
@@ -927,24 +973,33 @@ def carregar_fundamentus_fiis() -> dict[str, dict]:
         resp = requests.get(FUNDAMENTUS_FIIS_URL, headers=FUNDAMENTUS_HEADERS, timeout=20)
         if resp.status_code != 200:
             return {}
+        if not resp.encoding or resp.encoding.lower() in ("ascii", "iso-8859-1"):
+            resp.encoding = resp.apparent_encoding or "iso-8859-1"
         tabelas = pd.read_html(io.StringIO(resp.text), decimal=",", thousands=".")
         if not tabelas:
             return {}
         df = tabelas[0].copy()
-        df.columns = [str(c).strip() for c in df.columns]
-        if "Papel" not in df.columns:
+        cols = [str(c).strip() for c in df.columns]
+        df.columns = cols
+
+        col_papel = _achar_coluna(cols, ["Papel"], [("papel",)])
+        if not col_papel:
             return {}
+        col_preco = _achar_coluna(cols, ["Cotação", "Cotacao"], [("cota",)])
+        col_dy = _achar_coluna(cols, ["Dividend Yield", "Div.Yield"], [("yield",)])
+        col_pvp = _achar_coluna(cols, ["P/VP"])
+        col_seg = _achar_coluna(cols, ["Segmento"], [("segment",)])
 
         resultado: dict[str, dict] = {}
         for _, r in df.iterrows():
-            tk = normalizar_ticker(str(r.get("Papel", "")))
+            tk = normalizar_ticker(str(r.get(col_papel, "")))
             if not tk:
                 continue
-            seg = str(r.get("Segmento", "")).strip()
+            seg = str(r.get(col_seg, "")).strip() if col_seg else ""
             resultado[tk] = {
-                "Preço": _parse_num_br(r.get("Cotação")),
-                "DY 12m": _parse_num_br(r.get("Dividend Yield")),
-                "P/VP": _parse_num_br(r.get("P/VP")),
+                "Preço": _parse_num_br(r.get(col_preco)) if col_preco else None,
+                "DY 12m": _parse_num_br(r.get(col_dy)) if col_dy else None,
+                "P/VP": _parse_num_br(r.get(col_pvp)) if col_pvp else None,
                 "Setor": seg if seg and seg not in ("nan", "None", "-") else "—",
             }
         return resultado
@@ -1286,7 +1341,7 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
 
 
 def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) -> dict:
-    """Calcula Prêmios de Risco (IPCA+ e Selic) e classificação Apto / Atenção / Inapto."""
+    """Calcula o Prêmio de Risco específico de cada subaba e a classificação Apto / Atenção / Inapto."""
     dy = row.get("DY 12m")
     pl = row.get("P/L")
     pvp = row.get("P/VP")
@@ -1315,7 +1370,7 @@ def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) 
 
     if categoria == "dividendos":
         premio_ipca = (dy - ipca_ref) if dy is not None else None
-        premio_selic = (dy - selic_ref) if dy is not None else None
+        premio_selic = None
 
         checar("DY<6%", dy, lambda v: v >= 6.0)
         checar("P/L", pl, lambda v: 0 < v <= 15.0)
@@ -1328,7 +1383,7 @@ def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) 
         checar("Prêmio IPCA+<=0", premio_ipca, lambda v: v > 0.0)
 
     elif categoria == "crescimento":
-        premio_ipca = (ey - ipca_ref) if ey is not None else None
+        premio_ipca = None
         premio_selic = (ey - selic_ref) if ey is not None else None
 
         checar("Cresc<10%", cresc, lambda v: v >= 10.0)
@@ -1338,11 +1393,11 @@ def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) 
         if pl is not None and not pd.isna(pl) and float(pl) <= 0:
             eliminatorio = True
         checar("EV/EBITDA>15", ev_ebitda, lambda v: v <= 15.0)
-        checar("Prêmio EY IPCA+<0", premio_ipca, lambda v: v >= 0.0)
+        checar("Prêmio EY Selic<0", premio_selic, lambda v: v >= 0.0)
 
     else:  # fiis
         premio_ipca = (dy - ipca_ref) if dy is not None else None
-        premio_selic = (dy - selic_ref) if dy is not None else None
+        premio_selic = None
 
         checar("P/VP (0,80–1,05)", pvp, lambda v: 0.80 <= v <= 1.05)
         if pvp is not None and not pd.isna(pvp) and float(pvp) > 1.20:
@@ -1478,7 +1533,6 @@ def render_subaba_fundamentalista(
                 "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "DY 12m": df_res["DY 12m"].map(fmt_pct),
                 "Prêmio IPCA+": df_res["Prêmio IPCA+"].map(lambda v: fmt_pct(v, 2, sinal=True)),
-                "Prêmio Selic": df_res["Prêmio Selic"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "P/L": df_res["P/L"].map(fmt_num),
                 "P/VP": df_res["P/VP"].map(fmt_num),
                 "ROE": df_res["ROE"].map(fmt_pct),
@@ -1503,7 +1557,6 @@ def render_subaba_fundamentalista(
                 "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "P/L": df_res["P/L"].map(fmt_num),
                 "EY (1/P/L)": df_res["EY"].map(fmt_pct),
-                "Prêmio IPCA+": df_res["Prêmio IPCA+"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "Prêmio Selic": df_res["Prêmio Selic"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "P/VP": df_res["P/VP"].map(fmt_num),
                 "ROE": df_res["ROE"].map(fmt_pct),
@@ -1518,7 +1571,7 @@ def render_subaba_fundamentalista(
         )
         legenda = (
             f"**Critérios (Crescimento):** Cresc. Receita ≥ 10% • ROE ≥ 15% • Margem Líq. > 0% • "
-            f"0 < P/L ≤ 25 • EV/EBITDA ≤ 15 • Prêmio IPCA+ (EY − {fmt_pct(ipca_ref)}) ≥ 0%. "
+            f"0 < P/L ≤ 25 • EV/EBITDA ≤ 15 • Prêmio Selic (EY − {fmt_pct(selic_ref)}) ≥ 0%. "
             f"Eliminatórios: P/L ≤ 0 ou Margem Líq. ≤ 0%."
         )
     else:
@@ -1529,7 +1582,6 @@ def render_subaba_fundamentalista(
                 "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "DY 12m": df_res["DY 12m"].map(fmt_pct),
                 "Prêmio IPCA+": df_res["Prêmio IPCA+"].map(lambda v: fmt_pct(v, 2, sinal=True)),
-                "Prêmio Selic": df_res["Prêmio Selic"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "Últ. Prov.": df_res["Últ. Prov."].map(lambda v: fmt_brl(v, 4) if v is not None else "—"),
                 "P/VP": df_res["P/VP"].map(fmt_num),
                 "Mín 52s": df_res["Mín 52s"].map(lambda v: fmt_brl(v) if v is not None else "—"),
@@ -2125,7 +2177,7 @@ def main() -> None:
                 step=0.10,
                 format="%.2f",
                 key="ref_ipca_mais",
-                help="Taxa real anual usada no cálculo do Prêmio de Risco IPCA+.",
+                help="Taxa real anual usada no Prêmio de Risco de Dividendos e FIIs.",
             )
         with cr2:
             selic_ref = st.number_input(
@@ -2136,7 +2188,7 @@ def main() -> None:
                 step=0.25,
                 format="%.2f",
                 key="ref_selic_meta",
-                help="Carregada automaticamente do Banco Central (SGS série 432). Editável se necessário.",
+                help="Carregada automaticamente do Banco Central (SGS série 432). Usada no Prêmio de Risco de Crescimento.",
             )
         with cr3:
             st.write("")
