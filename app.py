@@ -936,8 +936,16 @@ def carregar_fundamentus_acoes() -> dict[str, dict]:
         col_ev = _achar_coluna(cols, ["EV/EBITDA"])
         col_dpl = _achar_coluna(
             cols,
-            ["Dív.Brut/ Patrim.", "Div.Brut/ Patrim.", "Dív.Brut/Patrim.", "Dív.Bruta/ Patrim."],
-            [("div", "patrim"), ("div", "brut")],
+            [
+                "Dív.Brut/ Patrim.",
+                "Div.Brut/ Patrim.",
+                "Dív.Líq/ Patrim.",
+                "Div.Liq/ Patrim.",
+                "Dív.Brut/Patrim.",
+                "Dív.Líq/Patrim.",
+                "Dív.Bruta/ Patrim.",
+            ],
+            [("div", "patrim"), ("patrim",), ("div", "brut"), ("div", "pl")],
         )
         col_cresc = _achar_coluna(
             cols,
@@ -1341,7 +1349,8 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
 
 
 def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) -> dict:
-    """Calcula o Prêmio de Risco específico de cada subaba e a classificação Apto / Atenção / Inapto."""
+    """Calcula o Prêmio de Risco específico, Preço Teto Barsi (Dividendos) e a classificação."""
+    preco = row.get("Preço")
     dy = row.get("DY 12m")
     pl = row.get("P/L")
     pvp = row.get("P/VP")
@@ -1353,6 +1362,9 @@ def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) 
     ult_prov = row.get("Últ. Prov.")
 
     ey = (100.0 / pl) if (pl is not None and pl > 0) else None
+    dpa_12m = None
+    preco_teto = None
+    margem_seg = None
 
     falhas: list[str] = []
     faltantes: list[str] = []
@@ -1371,6 +1383,11 @@ def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) 
     if categoria == "dividendos":
         premio_ipca = (dy - ipca_ref) if dy is not None else None
         premio_selic = None
+
+        if preco is not None and dy is not None and preco > 0 and dy >= 0:
+            dpa_12m = float(preco) * (float(dy) / 100.0)
+            preco_teto = dpa_12m / 0.06
+            margem_seg = ((preco_teto - float(preco)) / float(preco)) * 100.0
 
         checar("DY<6%", dy, lambda v: v >= 6.0)
         checar("P/L", pl, lambda v: 0 < v <= 15.0)
@@ -1422,6 +1439,9 @@ def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) 
 
     return {
         "EY": ey,
+        "DPA 12m": dpa_12m,
+        "Preço Teto": preco_teto,
+        "Margem Seg.": margem_seg,
         "Prêmio IPCA+": premio_ipca,
         "Prêmio Selic": premio_selic,
         "Avaliação": avaliacao,
@@ -1532,6 +1552,9 @@ def render_subaba_fundamentalista(
                 "Avaliação": df_res["Avaliação"],
                 "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "DY 12m": df_res["DY 12m"].map(fmt_pct),
+                "DPA 12m": df_res["DPA 12m"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "Preço Teto (6%)": df_res["Preço Teto"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "Margem Seg.": df_res["Margem Seg."].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "Prêmio IPCA+": df_res["Prêmio IPCA+"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "P/L": df_res["P/L"].map(fmt_num),
                 "P/VP": df_res["P/VP"].map(fmt_num),
@@ -1547,7 +1570,9 @@ def render_subaba_fundamentalista(
         legenda = (
             f"**Critérios (Dividendos):** DY ≥ 6% • 0 < P/L ≤ 15 • P/VP ≤ 2,0 • ROE ≥ 10% • "
             f"Margem Líq. > 0% • Dív./PL ≤ 1,5 • Prêmio IPCA+ (DY − {fmt_pct(ipca_ref)}) > 0%. "
-            f"Eliminatórios: P/L ≤ 0 ou Margem Líq. ≤ 0%."
+            f"Eliminatórios: P/L ≤ 0 ou Margem Líq. ≤ 0%.  \n"
+            f"**Método Barsi (ref. 12m):** DPA 12m = Preço × DY 12m • Preço Teto = DPA 12m ÷ 0,06 • "
+            f"Margem Seg. = (Preço Teto − Preço) ÷ Preço (+ abaixo do teto / − acima do teto)."
         )
     elif categoria == "crescimento":
         exib = pd.DataFrame(
