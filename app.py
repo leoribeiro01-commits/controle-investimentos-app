@@ -80,6 +80,7 @@ REQUIRED_SECRETS = (
 )
 
 BOLSAI_BASE_URL = "https://api.usebolsai.com/api/v1"
+BCB_SELIC_URL = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.432/dados/ultimos/1?formato=json"
 DB_PATH = Path(tempfile.gettempdir()) / "controle_investimentos_b3.db"
 
 
@@ -92,10 +93,12 @@ def fmt_brl(valor: float, casas: int = 2) -> str:
     return "R$ " + s.replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def fmt_pct(valor: float | None, casas: int = 2) -> str:
+def fmt_pct(valor: float | None, casas: int = 2, sinal: bool = False) -> str:
     if valor is None or pd.isna(valor):
         return "—"
-    return f"{float(valor):.{casas}f}%".replace(".", ",")
+    v = float(valor)
+    prefixo = "+" if sinal and v > 0 else ""
+    return f"{prefixo}{v:.{casas}f}%".replace(".", ",")
 
 
 def fmt_num(valor: float | None, casas: int = 2) -> str:
@@ -827,6 +830,26 @@ def remover_watchlist(db_path: Path, item_id: int) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Taxa Selic automática via Banco Central (SGS 432)
+# ---------------------------------------------------------------------------
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def buscar_selic_bcb() -> tuple[float | None, str]:
+    try:
+        resp = requests.get(BCB_SELIC_URL, timeout=10)
+        if resp.status_code == 200:
+            dados = resp.json()
+            if isinstance(dados, list) and dados:
+                item = dados[0]
+                valor = float(str(item.get("valor", "")).replace(",", "."))
+                data_ref = str(item.get("data", ""))
+                return valor, data_ref
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+    return None, ""
+
+
+# ---------------------------------------------------------------------------
 # Busca automática de dados fundamentalistas (bolsai + fallback yfinance)
 # ---------------------------------------------------------------------------
 
@@ -846,11 +869,51 @@ def _bolsai_key() -> str:
         return ""
 
 
+def _desempacotar_bolsai(payload) -> dict | None:
+    """Desempacota envelopes comuns de API (ex.: {'data': {...}}) e mescla sub-objetos úteis."""
+    if isinstance(payload, list):
+        payload = payload[0] if payload and isinstance(payload[0], dict) else None
+    if not isinstance(payload, dict):
+        return None
+
+    atual = payload
+    for chave in ("data", "result", "results", "item", "fii", "fundamentals", "fundamental", "quote", "stock"):
+        interno = atual.get(chave)
+        if isinstance(interno, dict) and interno:
+            # Se for envelope principal, desce para ele preservando chaves extras da raiz se não colidirem
+            mesclado = dict(atual)
+            mesclado.pop(chave, None)
+            mesclado.update(interno)
+            atual = mesclado
+        elif isinstance(interno, list) and interno and isinstance(interno[0], dict):
+            mesclado = dict(atual)
+            mesclado.pop(chave, None)
+            mesclado.update(interno[0])
+            atual = mesclado
+
+    # Segundo nível comum (ex.: {"data": {"fundamentals": {...}}})
+    for chave in ("fundamentals", "indicators", "indicadores", "metrics", "valuation", "quote", "price_data"):
+        interno = atual.get(chave)
+        if isinstance(interno, dict) and interno:
+            for k, v in interno.items():
+                if k not in atual or atual[k] in (None, ""):
+                    atual[k] = v
+
+    return atual
+
+
 def _primeiro_num(d: dict, *chaves) -> float | None:
     for k in chaves:
         v = d.get(k)
         if v is not None and v != "":
             try:
+                if isinstance(v, str):
+                    limpo = v.strip().replace("%", "").replace("R$", "").replace(" ", "")
+                    if "," in limpo and "." in limpo:
+                        limpo = limpo.replace(".", "").replace(",", ".")
+                    elif "," in limpo:
+                        limpo = limpo.replace(",", ".")
+                    return float(limpo)
                 return float(v)
             except (TypeError, ValueError):
                 continue
@@ -865,10 +928,10 @@ def _primeiro_txt(d: dict, *chaves) -> str | None:
     return None
 
 
-def _bolsai_get(endpoint: str) -> tuple[dict | None, int | None]:
+def _bolsai_get_raw(endpoint: str) -> tuple[dict | list | None, int | None, str | None]:
     api_key = _bolsai_key()
     if not api_key:
-        return None, None
+        return None, None, None
     try:
         resp = requests.get(
             f"{BOLSAI_BASE_URL}{endpoint}",
@@ -879,14 +942,20 @@ def _bolsai_get(endpoint: str) -> tuple[dict | None, int | None]:
         if rem is not None:
             st.session_state["bolsai_remaining"] = rem
         if resp.status_code == 200:
-            payload = resp.json()
-            return (payload if isinstance(payload, dict) else None), 200
-        return None, resp.status_code
+            return resp.json(), 200, rem
+        return None, resp.status_code, rem
     except requests.RequestException:
-        return None, None
+        return None, None, None
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
+def _bolsai_get(endpoint: str) -> tuple[dict | None, int | None]:
+    payload, status_code, _ = _bolsai_get_raw(endpoint)
+    if payload is None:
+        return None, status_code
+    return _desempacotar_bolsai(payload), status_code
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
 def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
     tk_norm = normalizar_ticker(ticker)
     simbolo = f"{tk_norm}.SA"
@@ -911,20 +980,33 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
 
     fontes = []
 
-    # 1) Fonte principal: bolsai
+    # 1) Fonte principal: bolsai (com desempacotamento)
     if _bolsai_key():
         if categoria == "fiis":
             fii_data, st_fii = _bolsai_get(f"/fiis/{tk_norm}")
             if fii_data:
-                dados["Preço"] = _primeiro_num(fii_data, "close_price", "price", "close")
-                dy = _primeiro_num(fii_data, "dividend_yield_ttm", "dy_12m", "dividend_yield", "dy")
+                dados["Preço"] = _primeiro_num(fii_data, "close_price", "price", "close", "cotacao", "preco")
+                dy = _primeiro_num(
+                    fii_data,
+                    "dividend_yield_ttm",
+                    "dy_12m",
+                    "dividend_yield",
+                    "dy",
+                    "dividend_yield_12m",
+                )
                 if dy is not None:
                     dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
-                dados["P/VP"] = _primeiro_num(fii_data, "pvp", "p_vp", "price_to_book")
-                dados["Últ. Prov."] = _primeiro_num(fii_data, "last_dividend", "ultimo_rendimento", "last_distribution")
-                dados["Mín 52s"] = _primeiro_num(fii_data, "low_52w", "min_52w")
-                dados["Máx 52s"] = _primeiro_num(fii_data, "high_52w", "max_52w")
-                seg = _primeiro_txt(fii_data, "segment", "segmento", "sector")
+                dados["P/VP"] = _primeiro_num(fii_data, "pvp", "p_vp", "price_to_book", "p_vpa")
+                dados["Últ. Prov."] = _primeiro_num(
+                    fii_data,
+                    "last_dividend",
+                    "ultimo_rendimento",
+                    "last_distribution",
+                    "last_provento",
+                )
+                dados["Mín 52s"] = _primeiro_num(fii_data, "low_52w", "min_52w", "fifty_two_week_low")
+                dados["Máx 52s"] = _primeiro_num(fii_data, "high_52w", "max_52w", "fifty_two_week_high")
+                seg = _primeiro_txt(fii_data, "segment", "segmento", "sector", "setor")
                 if seg:
                     dados["Setor"] = seg
                 fontes.append("bolsai")
@@ -933,24 +1015,30 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
         else:
             fund_data, st_fund = _bolsai_get(f"/fundamentals/{tk_norm}")
             if fund_data:
-                dados["Preço"] = _primeiro_num(fund_data, "close_price", "price", "close")
-                dados["P/L"] = _primeiro_num(fund_data, "pl", "p_l", "pe_ratio", "trailing_pe")
-                dados["P/VP"] = _primeiro_num(fund_data, "pvp", "p_vp", "pb_ratio")
-                dy = _primeiro_num(fund_data, "dividend_yield", "dy", "dy_12m")
+                dados["Preço"] = _primeiro_num(fund_data, "close_price", "price", "close", "cotacao", "preco")
+                dados["P/L"] = _primeiro_num(fund_data, "pl", "p_l", "pe_ratio", "trailing_pe", "pe")
+                dados["P/VP"] = _primeiro_num(fund_data, "pvp", "p_vp", "pb_ratio", "price_to_book")
+                dy = _primeiro_num(fund_data, "dividend_yield", "dy", "dy_12m", "dividend_yield_ttm")
                 if dy is not None:
                     dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
-                roe = _primeiro_num(fund_data, "roe")
+                roe = _primeiro_num(fund_data, "roe", "return_on_equity")
                 if roe is not None:
                     dados["ROE"] = roe * 100.0 if -1.0 < roe < 1.0 else roe
-                ml = _primeiro_num(fund_data, "margem_liquida", "net_margin")
+                ml = _primeiro_num(fund_data, "margem_liquida", "net_margin", "profit_margin", "profit_margins")
                 if ml is not None:
                     dados["Margem Líq."] = ml * 100.0 if -1.0 < ml < 1.0 else ml
-                cr = _primeiro_num(fund_data, "crescimento_receita", "revenue_growth")
+                cr = _primeiro_num(fund_data, "crescimento_receita", "revenue_growth", "cagr_receita")
                 if cr is not None:
                     dados["Cresc. Receita"] = cr * 100.0 if -1.0 < cr < 1.0 else cr
-                dados["EV/EBITDA"] = _primeiro_num(fund_data, "ev_ebitda")
-                dados["Dív./PL"] = _primeiro_num(fund_data, "divida_liquida_pl", "net_debt_equity", "debt_to_equity")
-                seg = _primeiro_txt(fund_data, "sector", "setor", "segment")
+                dados["EV/EBITDA"] = _primeiro_num(fund_data, "ev_ebitda", "ev_to_ebitda")
+                dados["Dív./PL"] = _primeiro_num(
+                    fund_data,
+                    "divida_liquida_pl",
+                    "net_debt_equity",
+                    "debt_to_equity",
+                    "div_liquida_pl",
+                )
+                seg = _primeiro_txt(fund_data, "sector", "setor", "segment", "industry")
                 if seg:
                     dados["Setor"] = seg
                 fontes.append("bolsai")
@@ -961,7 +1049,7 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
             if dados["Preço"] is None and st_fund != 429:
                 quote_data, _ = _bolsai_get(f"/stocks/{tk_norm}/quote")
                 if quote_data:
-                    dados["Preço"] = _primeiro_num(quote_data, "close", "close_price", "price")
+                    dados["Preço"] = _primeiro_num(quote_data, "close", "close_price", "price", "preco")
                     if "bolsai" not in fontes:
                         fontes.append("bolsai")
 
@@ -971,7 +1059,16 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
         or dados["P/VP"] is None
         or dados["DY 12m"] is None
         or (categoria == "fiis" and (dados["Últ. Prov."] is None or dados["Mín 52s"] is None or dados["Máx 52s"] is None))
-        or (categoria != "fiis" and (dados["P/L"] is None or dados["ROE"] is None or dados["Margem Líq."] is None))
+        or (
+            categoria != "fiis"
+            and (
+                dados["P/L"] is None
+                or dados["ROE"] is None
+                or dados["Margem Líq."] is None
+                or dados["Dív./PL"] is None
+                or (categoria == "crescimento" and (dados["Cresc. Receita"] is None or dados["EV/EBITDA"] is None))
+            )
+        )
     )
 
     if campos_faltando:
@@ -1016,7 +1113,9 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
                 usou_yf = True
 
             if dados["Dív./PL"] is None and info.get("debtToEquity") is not None:
-                dados["Dív./PL"] = float(info["debtToEquity"])
+                d_pl = float(info["debtToEquity"])
+                # yfinance geralmente retorna debtToEquity em percentual (ex.: 85.4 -> 0.854)
+                dados["Dív./PL"] = d_pl / 100.0 if abs(d_pl) > 10 else d_pl
                 usou_yf = True
 
             if dados["Mín 52s"] is None and info.get("fiftyTwoWeekLow") is not None:
@@ -1055,7 +1154,102 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
     return dados
 
 
-def render_subaba_fundamentalista(categoria: str, titulo: str, df_ops: pd.DataFrame) -> None:
+def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) -> dict:
+    """Calcula Prêmios de Risco (IPCA+ e Selic) e classificação Apto / Atenção / Inapto."""
+    dy = row.get("DY 12m")
+    pl = row.get("P/L")
+    pvp = row.get("P/VP")
+    roe = row.get("ROE")
+    ml = row.get("Margem Líq.")
+    cresc = row.get("Cresc. Receita")
+    ev_ebitda = row.get("EV/EBITDA")
+    div_pl = row.get("Dív./PL")
+    ult_prov = row.get("Últ. Prov.")
+
+    ey = (100.0 / pl) if (pl is not None and pl > 0) else None
+
+    falhas: list[str] = []
+    faltantes: list[str] = []
+    eliminatorio = False
+
+    def checar(nome: str, valor, condicao_ok, critico: bool = False):
+        nonlocal eliminatorio
+        if valor is None or pd.isna(valor):
+            faltantes.append(nome)
+            return
+        if not condicao_ok(float(valor)):
+            falhas.append(nome)
+            if critico:
+                eliminatorio = True
+
+    if categoria == "dividendos":
+        premio_ipca = (dy - ipca_ref) if dy is not None else None
+        premio_selic = (dy - selic_ref) if dy is not None else None
+
+        checar("DY<6%", dy, lambda v: v >= 6.0)
+        checar("P/L", pl, lambda v: 0 < v <= 15.0)
+        if pl is not None and not pd.isna(pl) and float(pl) <= 0:
+            eliminatorio = True
+        checar("P/VP>2", pvp, lambda v: v <= 2.0)
+        checar("ROE<10%", roe, lambda v: v >= 10.0)
+        checar("Margem<=0", ml, lambda v: v > 0.0, critico=True)
+        checar("Dív/PL>1,5", div_pl, lambda v: v <= 1.5)
+        checar("Prêmio IPCA+<=0", premio_ipca, lambda v: v > 0.0)
+
+    elif categoria == "crescimento":
+        premio_ipca = (ey - ipca_ref) if ey is not None else None
+        premio_selic = (ey - selic_ref) if ey is not None else None
+
+        checar("Cresc<10%", cresc, lambda v: v >= 10.0)
+        checar("ROE<15%", roe, lambda v: v >= 15.0)
+        checar("Margem<=0", ml, lambda v: v > 0.0, critico=True)
+        checar("P/L", pl, lambda v: 0 < v <= 25.0)
+        if pl is not None and not pd.isna(pl) and float(pl) <= 0:
+            eliminatorio = True
+        checar("EV/EBITDA>15", ev_ebitda, lambda v: v <= 15.0)
+        checar("Prêmio EY IPCA+<0", premio_ipca, lambda v: v >= 0.0)
+
+    else:  # fiis
+        premio_ipca = (dy - ipca_ref) if dy is not None else None
+        premio_selic = (dy - selic_ref) if dy is not None else None
+
+        checar("P/VP (0,80–1,05)", pvp, lambda v: 0.80 <= v <= 1.05)
+        if pvp is not None and not pd.isna(pvp) and float(pvp) > 1.20:
+            eliminatorio = True
+        checar("DY<8%", dy, lambda v: v >= 8.0)
+        checar("Prêmio IPCA+<2%", premio_ipca, lambda v: v >= 2.0)
+        checar("Últ. Prov.<=0", ult_prov, lambda v: v > 0.0, critico=True)
+
+    if eliminatorio or len(falhas) >= 2:
+        avaliacao = "❌ Inapto"
+    elif len(falhas) == 1 or len(faltantes) >= 1:
+        avaliacao = "⚠️ Atenção"
+    else:
+        avaliacao = "✅ Apto"
+
+    partes = []
+    if falhas:
+        partes.append("Falha: " + ", ".join(falhas))
+    if faltantes:
+        partes.append("Sem dado: " + ", ".join(faltantes))
+    motivo = " | ".join(partes) if partes else "Todos os critérios OK"
+
+    return {
+        "EY": ey,
+        "Prêmio IPCA+": premio_ipca,
+        "Prêmio Selic": premio_selic,
+        "Avaliação": avaliacao,
+        "Motivo": motivo,
+    }
+
+
+def render_subaba_fundamentalista(
+    categoria: str,
+    titulo: str,
+    df_ops: pd.DataFrame,
+    ipca_ref: float,
+    selic_ref: float,
+) -> None:
     st.markdown(f"#### {titulo}")
     df_wl = carregar_watchlist(categoria)
 
@@ -1134,7 +1328,11 @@ def render_subaba_fundamentalista(categoria: str, titulo: str, df_ops: pd.DataFr
         return
 
     with st.spinner(f"Buscando dados automáticos de {titulo}..."):
-        resultados = [buscar_dados_fundamentalistas(t, categoria) for t in df_wl["ticker"].tolist()]
+        resultados = []
+        for t in df_wl["ticker"].tolist():
+            d = buscar_dados_fundamentalistas(t, categoria)
+            av = avaliar_ativo(d, categoria, ipca_ref, selic_ref)
+            resultados.append({**d, **av})
 
     df_res = pd.DataFrame(resultados)
 
@@ -1142,50 +1340,84 @@ def render_subaba_fundamentalista(categoria: str, titulo: str, df_ops: pd.DataFr
         exib = pd.DataFrame(
             {
                 "Ticker": df_res["Ticker"],
+                "Avaliação": df_res["Avaliação"],
                 "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "DY 12m": df_res["DY 12m"].map(fmt_pct),
+                "Prêmio IPCA+": df_res["Prêmio IPCA+"].map(lambda v: fmt_pct(v, 2, sinal=True)),
+                "Prêmio Selic": df_res["Prêmio Selic"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "P/L": df_res["P/L"].map(fmt_num),
                 "P/VP": df_res["P/VP"].map(fmt_num),
                 "ROE": df_res["ROE"].map(fmt_pct),
                 "Margem Líq.": df_res["Margem Líq."].map(fmt_pct),
                 "Dív./PL": df_res["Dív./PL"].map(fmt_num),
+                "Motivo / Detalhes": df_res["Motivo"],
                 "Setor": df_res["Setor"],
                 "Fonte": df_res["Fonte"],
                 "Status": df_res["Status"],
             }
+        )
+        legenda = (
+            f"**Critérios (Dividendos):** DY ≥ 6% • 0 < P/L ≤ 15 • P/VP ≤ 2,0 • ROE ≥ 10% • "
+            f"Margem Líq. > 0% • Dív./PL ≤ 1,5 • Prêmio IPCA+ (DY − {fmt_pct(ipca_ref)}) > 0%. "
+            f"Eliminatórios: P/L ≤ 0 ou Margem Líq. ≤ 0%."
         )
     elif categoria == "crescimento":
         exib = pd.DataFrame(
             {
                 "Ticker": df_res["Ticker"],
+                "Avaliação": df_res["Avaliação"],
                 "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "P/L": df_res["P/L"].map(fmt_num),
+                "EY (1/P/L)": df_res["EY"].map(fmt_pct),
+                "Prêmio IPCA+": df_res["Prêmio IPCA+"].map(lambda v: fmt_pct(v, 2, sinal=True)),
+                "Prêmio Selic": df_res["Prêmio Selic"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "P/VP": df_res["P/VP"].map(fmt_num),
                 "ROE": df_res["ROE"].map(fmt_pct),
                 "Cresc. Receita": df_res["Cresc. Receita"].map(fmt_pct),
                 "Margem Líq.": df_res["Margem Líq."].map(fmt_pct),
                 "EV/EBITDA": df_res["EV/EBITDA"].map(fmt_num),
+                "Motivo / Detalhes": df_res["Motivo"],
                 "Setor": df_res["Setor"],
                 "Fonte": df_res["Fonte"],
                 "Status": df_res["Status"],
             }
         )
+        legenda = (
+            f"**Critérios (Crescimento):** Cresc. Receita ≥ 10% • ROE ≥ 15% • Margem Líq. > 0% • "
+            f"0 < P/L ≤ 25 • EV/EBITDA ≤ 15 • Prêmio IPCA+ (EY − {fmt_pct(ipca_ref)}) ≥ 0%. "
+            f"Eliminatórios: P/L ≤ 0 ou Margem Líq. ≤ 0%."
+        )
     else:
         exib = pd.DataFrame(
             {
                 "Ticker": df_res["Ticker"],
+                "Avaliação": df_res["Avaliação"],
                 "Preço": df_res["Preço"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "DY 12m": df_res["DY 12m"].map(fmt_pct),
+                "Prêmio IPCA+": df_res["Prêmio IPCA+"].map(lambda v: fmt_pct(v, 2, sinal=True)),
+                "Prêmio Selic": df_res["Prêmio Selic"].map(lambda v: fmt_pct(v, 2, sinal=True)),
                 "Últ. Prov.": df_res["Últ. Prov."].map(lambda v: fmt_brl(v, 4) if v is not None else "—"),
                 "P/VP": df_res["P/VP"].map(fmt_num),
                 "Mín 52s": df_res["Mín 52s"].map(lambda v: fmt_brl(v) if v is not None else "—"),
                 "Máx 52s": df_res["Máx 52s"].map(lambda v: fmt_brl(v) if v is not None else "—"),
+                "Motivo / Detalhes": df_res["Motivo"],
                 "Fonte": df_res["Fonte"],
                 "Status": df_res["Status"],
             }
         )
+        legenda = (
+            f"**Critérios (FIIs / Fiagros):** P/VP entre 0,80 e 1,05 • DY ≥ 8% • "
+            f"Prêmio IPCA+ (DY − {fmt_pct(ipca_ref)}) ≥ +2,0% • Últ. Prov. > 0. "
+            f"Eliminatórios: P/VP > 1,20 ou Últ. Prov. ≤ 0."
+        )
 
     st.dataframe(exib, width="stretch", height="content", hide_index=True)
+    st.caption(
+        f"{legenda}  \n"
+        "**Regra de classificação:** ✅ **Apto** (atendeu tudo) • "
+        "⚠️ **Atenção** (1 falha ou algum dado ausente) • "
+        "❌ **Inapto** (2+ falhas ou critério eliminatório)."
+    )
 
     with st.expander("🗑️ Remover ticker desta lista"):
         opcoes = {int(r.id): str(r.ticker) for r in df_wl.itertuples(index=False)}
@@ -1742,18 +1974,52 @@ def main() -> None:
     with aba_fund:
         st.subheader("Análise Fundamentalista Automática (B3)")
         st.caption(
-            "Fonte principal: **bolsai** (cache de 6 horas para economizar cota gratuita). "
+            "Fonte principal: **bolsai** (cache de 12 horas para economizar cota gratuita). "
             "Complemento automático via **Yahoo Finance (`.SA`)** para lacunas."
         )
+
+        selic_bcb, selic_data = buscar_selic_bcb()
+        selic_default = float(selic_bcb) if selic_bcb is not None else 12.25
+
+        cr1, cr2, cr3 = st.columns([1.2, 1.2, 2.0])
+        with cr1:
+            ipca_ref = st.number_input(
+                "Tesouro IPCA+ de referência (% a.a.)",
+                min_value=0.0,
+                max_value=20.0,
+                value=6.50,
+                step=0.10,
+                format="%.2f",
+                key="ref_ipca_mais",
+                help="Taxa real anual usada no cálculo do Prêmio de Risco IPCA+.",
+            )
+        with cr2:
+            selic_ref = st.number_input(
+                "Selic Meta (% a.a.)",
+                min_value=0.0,
+                max_value=30.0,
+                value=selic_default,
+                step=0.25,
+                format="%.2f",
+                key="ref_selic_meta",
+                help="Carregada automaticamente do Banco Central (SGS série 432). Editável se necessário.",
+            )
+        with cr3:
+            st.write("")
+            if selic_bcb is not None:
+                st.caption(f"🟢 Selic obtida do **BCB (SGS 432)**: **{fmt_pct(selic_bcb)} a.a.** (ref. {selic_data})")
+            else:
+                st.caption("🟠 BCB indisponível no momento — usando valor manual de Selic.")
+
         sub_div, sub_cresc, sub_fiis = st.tabs(
             ["💵 Ações de Dividendos", "🚀 Ações de Crescimento", "🏢 FIIs / Fiagros"]
         )
         with sub_div:
-            render_subaba_fundamentalista("dividendos", "Ações de Dividendos", df_ops)
+            render_subaba_fundamentalista("dividendos", "Ações de Dividendos", df_ops, ipca_ref, selic_ref)
         with sub_cresc:
-            render_subaba_fundamentalista("crescimento", "Ações de Crescimento", df_ops)
+            render_subaba_fundamentalista("crescimento", "Ações de Crescimento", df_ops, ipca_ref, selic_ref)
         with sub_fiis:
-            render_subaba_fundamentalista("fiis", "FIIs / Fiagros", df_ops)
+            render_subaba_fundamentalista("fiis", "FIIs / Fiagros", df_ops, ipca_ref, selic_ref)
 
     # --- ABA 5: CONFIGURAÇÕES ---
     with aba_cfg:
@@ -1788,6 +2054,35 @@ def main() -> None:
                     mime="application/octet-stream",
                     width="stretch",
                 )
+
+        st.divider()
+        with st.expander("🔍 Diagnóstico da API bolsai (inspecionar JSON bruto)"):
+            if not _bolsai_key():
+                st.warning("Configure `BOLSAI_API_KEY` nos Secrets do Streamlit para testar a API.")
+            else:
+                cd1, cd2, cd3 = st.columns([1.4, 1.2, 1.0])
+                diag_ticker = cd1.text_input("Ticker para teste", value="BBAS3", key="diag_tk")
+                diag_tipo = cd2.selectbox("Tipo de endpoint", ["Ação (/fundamentals)", "Cotação (/stocks/quote)", "FII (/fiis)"], key="diag_tipo")
+                cd3.write("")
+                if cd3.button("Testar endpoint", key="btn_diag_bolsai", width="stretch"):
+                    tk_t = normalizar_ticker(diag_ticker)
+                    if diag_tipo.startswith("Ação"):
+                        ep = f"/fundamentals/{tk_t}"
+                    elif diag_tipo.startswith("Cotação"):
+                        ep = f"/stocks/{tk_t}/quote"
+                    else:
+                        ep = f"/fiis/{tk_t}"
+                    with st.spinner(f"Consultando {ep}..."):
+                        bruto, st_code, rem = _bolsai_get_raw(ep)
+                    st.write(f"**Endpoint:** `{ep}` | **HTTP:** `{st_code}` | **Cota restante:** `{rem}`")
+                    if bruto is not None:
+                        st.markdown("**Chaves após desempacotamento:**")
+                        desemp = _desempacotar_bolsai(bruto)
+                        st.code(", ".join(sorted(desemp.keys())) if desemp else "Vazio")
+                        st.markdown("**JSON bruto retornado:**")
+                        st.json(bruto)
+                    else:
+                        st.error("Nenhum JSON retornado (verifique o ticker, o status HTTP ou a cota diária).")
 
 
 if __name__ == "__main__":
