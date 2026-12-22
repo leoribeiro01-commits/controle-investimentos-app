@@ -1,5 +1,6 @@
 import base64
 import hmac
+import io
 import sqlite3
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -81,6 +82,17 @@ REQUIRED_SECRETS = (
 
 BOLSAI_BASE_URL = "https://api.usebolsai.com/api/v1"
 BCB_SELIC_URL = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.432/dados/ultimos/1?formato=json"
+FUNDAMENTUS_ACOES_URL = "https://www.fundamentus.com.br/resultado.php"
+FUNDAMENTUS_FIIS_URL = "https://www.fundamentus.com.br/fii_resultado.php"
+FUNDAMENTUS_FII_PROV_URL = "https://www.fundamentus.com.br/fii_proventos.php"
+FUNDAMENTUS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 DB_PATH = Path(tempfile.gettempdir()) / "controle_investimentos_b3.db"
 
 
@@ -850,7 +862,122 @@ def buscar_selic_bcb() -> tuple[float | None, str]:
 
 
 # ---------------------------------------------------------------------------
-# Busca automática de dados fundamentalistas (bolsai + fallback yfinance)
+# Helpers numéricos + Fonte 1: Fundamentus (em lote, sem chave e sem cota)
+# ---------------------------------------------------------------------------
+
+def _parse_num_br(valor) -> float | None:
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return None
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    s = str(valor).strip()
+    if s in ("", "-", "—", "N/A", "None", "nan"):
+        return None
+    s = s.replace("%", "").replace("R$", "").replace(" ", "")
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def carregar_fundamentus_acoes() -> dict[str, dict]:
+    """Lê a tabela completa de ações do Fundamentus em uma única requisição HTTP."""
+    try:
+        resp = requests.get(FUNDAMENTUS_ACOES_URL, headers=FUNDAMENTUS_HEADERS, timeout=20)
+        if resp.status_code != 200:
+            return {}
+        tabelas = pd.read_html(io.StringIO(resp.text), decimal=",", thousands=".")
+        if not tabelas:
+            return {}
+        df = tabelas[0].copy()
+        df.columns = [str(c).strip() for c in df.columns]
+        if "Papel" not in df.columns:
+            return {}
+
+        resultado: dict[str, dict] = {}
+        for _, r in df.iterrows():
+            tk = normalizar_ticker(str(r.get("Papel", "")))
+            if not tk:
+                continue
+            resultado[tk] = {
+                "Preço": _parse_num_br(r.get("Cotação")),
+                "P/L": _parse_num_br(r.get("P/L")),
+                "P/VP": _parse_num_br(r.get("P/VP")),
+                "DY 12m": _parse_num_br(r.get("Div.Yield")),
+                "ROE": _parse_num_br(r.get("ROE")),
+                "Margem Líq.": _parse_num_br(r.get("Mrg. Líq.")),
+                "EV/EBITDA": _parse_num_br(r.get("EV/EBITDA")),
+                "Dív./PL": _parse_num_br(r.get("Dív.Brut/ Patrim.")),
+                "Cresc. Receita": _parse_num_br(r.get("Cresc. Rec.5a")),
+            }
+        return resultado
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def carregar_fundamentus_fiis() -> dict[str, dict]:
+    """Lê a tabela completa de FIIs do Fundamentus em uma única requisição HTTP."""
+    try:
+        resp = requests.get(FUNDAMENTUS_FIIS_URL, headers=FUNDAMENTUS_HEADERS, timeout=20)
+        if resp.status_code != 200:
+            return {}
+        tabelas = pd.read_html(io.StringIO(resp.text), decimal=",", thousands=".")
+        if not tabelas:
+            return {}
+        df = tabelas[0].copy()
+        df.columns = [str(c).strip() for c in df.columns]
+        if "Papel" not in df.columns:
+            return {}
+
+        resultado: dict[str, dict] = {}
+        for _, r in df.iterrows():
+            tk = normalizar_ticker(str(r.get("Papel", "")))
+            if not tk:
+                continue
+            seg = str(r.get("Segmento", "")).strip()
+            resultado[tk] = {
+                "Preço": _parse_num_br(r.get("Cotação")),
+                "DY 12m": _parse_num_br(r.get("Dividend Yield")),
+                "P/VP": _parse_num_br(r.get("P/VP")),
+                "Setor": seg if seg and seg not in ("nan", "None", "-") else "—",
+            }
+        return resultado
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def buscar_ultimo_provento_fii_fundamentus(ticker: str) -> float | None:
+    """Busca o último rendimento distribuído de um FII no Fundamentus."""
+    try:
+        resp = requests.get(
+            FUNDAMENTUS_FII_PROV_URL,
+            params={"papel": normalizar_ticker(ticker), "tipo": "2"},
+            headers=FUNDAMENTUS_HEADERS,
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            return None
+        tabelas = pd.read_html(io.StringIO(resp.text), decimal=",", thousands=".")
+        if not tabelas or tabelas[0].empty:
+            return None
+        df = tabelas[0].copy()
+        df.columns = [str(c).strip() for c in df.columns]
+        if "Valor" in df.columns:
+            return _parse_num_br(df["Valor"].iloc[0])
+        return None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Fonte 2: bolsai (opcional) + Fonte 3: yfinance (último recurso)
 # ---------------------------------------------------------------------------
 
 def _pct_yahoo(valor) -> float | None:
@@ -870,7 +997,6 @@ def _bolsai_key() -> str:
 
 
 def _desempacotar_bolsai(payload) -> dict | None:
-    """Desempacota envelopes comuns de API (ex.: {'data': {...}}) e mescla sub-objetos úteis."""
     if isinstance(payload, list):
         payload = payload[0] if payload and isinstance(payload[0], dict) else None
     if not isinstance(payload, dict):
@@ -880,7 +1006,6 @@ def _desempacotar_bolsai(payload) -> dict | None:
     for chave in ("data", "result", "results", "item", "fii", "fundamentals", "fundamental", "quote", "stock"):
         interno = atual.get(chave)
         if isinstance(interno, dict) and interno:
-            # Se for envelope principal, desce para ele preservando chaves extras da raiz se não colidirem
             mesclado = dict(atual)
             mesclado.pop(chave, None)
             mesclado.update(interno)
@@ -891,7 +1016,6 @@ def _desempacotar_bolsai(payload) -> dict | None:
             mesclado.update(interno[0])
             atual = mesclado
 
-    # Segundo nível comum (ex.: {"data": {"fundamentals": {...}}})
     for chave in ("fundamentals", "indicators", "indicadores", "metrics", "valuation", "quote", "price_data"):
         interno = atual.get(chave)
         if isinstance(interno, dict) and interno:
@@ -906,17 +1030,9 @@ def _primeiro_num(d: dict, *chaves) -> float | None:
     for k in chaves:
         v = d.get(k)
         if v is not None and v != "":
-            try:
-                if isinstance(v, str):
-                    limpo = v.strip().replace("%", "").replace("R$", "").replace(" ", "")
-                    if "," in limpo and "." in limpo:
-                        limpo = limpo.replace(".", "").replace(",", ".")
-                    elif "," in limpo:
-                        limpo = limpo.replace(",", ".")
-                    return float(limpo)
-                return float(v)
-            except (TypeError, ValueError):
-                continue
+            num = _parse_num_br(v)
+            if num is not None:
+                return num
     return None
 
 
@@ -955,10 +1071,19 @@ def _bolsai_get(endpoint: str) -> tuple[dict | None, int | None]:
     return _desempacotar_bolsai(payload), status_code
 
 
+def _campos_essenciais_faltando(dados: dict, categoria: str) -> bool:
+    if dados["Preço"] is None or dados["P/VP"] is None or dados["DY 12m"] is None:
+        return True
+    if categoria == "fiis":
+        return dados["Últ. Prov."] is None
+    if categoria == "dividendos":
+        return any(dados[k] is None for k in ("P/L", "ROE", "Margem Líq.", "Dív./PL"))
+    return any(dados[k] is None for k in ("P/L", "ROE", "Margem Líq.", "Cresc. Receita", "EV/EBITDA"))
+
+
 @st.cache_data(ttl=43200, show_spinner=False)
 def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
     tk_norm = normalizar_ticker(ticker)
-    simbolo = f"{tk_norm}.SA"
     dados = {
         "Ticker": tk_norm,
         "Preço": None,
@@ -980,100 +1105,129 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
 
     fontes = []
 
-    # 1) Fonte principal: bolsai (com desempacotamento)
-    if _bolsai_key():
+    # 1) Fonte principal: Fundamentus (1 requisição em lote, sem chave e sem limite de cota)
+    if categoria == "fiis":
+        mapa_fiis = carregar_fundamentus_fiis()
+        item = mapa_fiis.get(tk_norm)
+        if item:
+            for k in ("Preço", "DY 12m", "P/VP"):
+                if item.get(k) is not None:
+                    dados[k] = item[k]
+            if item.get("Setor") and item["Setor"] != "—":
+                dados["Setor"] = item["Setor"]
+            ult = buscar_ultimo_provento_fii_fundamentus(tk_norm)
+            if ult is not None:
+                dados["Últ. Prov."] = ult
+            fontes.append("fundamentus")
+    else:
+        mapa_acoes = carregar_fundamentus_acoes()
+        item = mapa_acoes.get(tk_norm)
+        if item:
+            for k in ("Preço", "P/L", "P/VP", "DY 12m", "ROE", "Margem Líq.", "EV/EBITDA", "Dív./PL", "Cresc. Receita"):
+                if item.get(k) is not None:
+                    dados[k] = item[k]
+            fontes.append("fundamentus")
+
+    # 2) Fallback 1: bolsai (apenas se faltar algum campo essencial)
+    if _campos_essenciais_faltando(dados, categoria) and _bolsai_key():
         if categoria == "fiis":
             fii_data, st_fii = _bolsai_get(f"/fiis/{tk_norm}")
             if fii_data:
-                dados["Preço"] = _primeiro_num(fii_data, "close_price", "price", "close", "cotacao", "preco")
-                dy = _primeiro_num(
-                    fii_data,
-                    "dividend_yield_ttm",
-                    "dy_12m",
-                    "dividend_yield",
-                    "dy",
-                    "dividend_yield_12m",
-                )
-                if dy is not None:
-                    dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
-                dados["P/VP"] = _primeiro_num(fii_data, "pvp", "p_vp", "price_to_book", "p_vpa")
-                dados["Últ. Prov."] = _primeiro_num(
-                    fii_data,
-                    "last_dividend",
-                    "ultimo_rendimento",
-                    "last_distribution",
-                    "last_provento",
-                )
-                dados["Mín 52s"] = _primeiro_num(fii_data, "low_52w", "min_52w", "fifty_two_week_low")
-                dados["Máx 52s"] = _primeiro_num(fii_data, "high_52w", "max_52w", "fifty_two_week_high")
-                seg = _primeiro_txt(fii_data, "segment", "segmento", "sector", "setor")
-                if seg:
-                    dados["Setor"] = seg
-                fontes.append("bolsai")
+                usou_b = False
+                if dados["Preço"] is None:
+                    p = _primeiro_num(fii_data, "close_price", "price", "close", "cotacao", "preco")
+                    if p is not None:
+                        dados["Preço"] = p
+                        usou_b = True
+                if dados["DY 12m"] is None:
+                    dy = _primeiro_num(fii_data, "dividend_yield_ttm", "dy_12m", "dividend_yield", "dy", "dividend_yield_12m")
+                    if dy is not None:
+                        dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
+                        usou_b = True
+                if dados["P/VP"] is None:
+                    pvp = _primeiro_num(fii_data, "pvp", "p_vp", "price_to_book", "p_vpa")
+                    if pvp is not None:
+                        dados["P/VP"] = pvp
+                        usou_b = True
+                if dados["Últ. Prov."] is None:
+                    up = _primeiro_num(fii_data, "last_dividend", "ultimo_rendimento", "last_distribution", "last_provento")
+                    if up is not None:
+                        dados["Últ. Prov."] = up
+                        usou_b = True
+                if dados["Mín 52s"] is None:
+                    dados["Mín 52s"] = _primeiro_num(fii_data, "low_52w", "min_52w", "fifty_two_week_low")
+                if dados["Máx 52s"] is None:
+                    dados["Máx 52s"] = _primeiro_num(fii_data, "high_52w", "max_52w", "fifty_two_week_high")
+                if dados["Setor"] == "—":
+                    seg = _primeiro_txt(fii_data, "segment", "segmento", "sector", "setor")
+                    if seg:
+                        dados["Setor"] = seg
+                if usou_b:
+                    fontes.append("bolsai")
             elif st_fii == 429:
                 dados["Status"] = "Cota bolsai (429)"
         else:
             fund_data, st_fund = _bolsai_get(f"/fundamentals/{tk_norm}")
             if fund_data:
-                dados["Preço"] = _primeiro_num(fund_data, "close_price", "price", "close", "cotacao", "preco")
-                dados["P/L"] = _primeiro_num(fund_data, "pl", "p_l", "pe_ratio", "trailing_pe", "pe")
-                dados["P/VP"] = _primeiro_num(fund_data, "pvp", "p_vp", "pb_ratio", "price_to_book")
-                dy = _primeiro_num(fund_data, "dividend_yield", "dy", "dy_12m", "dividend_yield_ttm")
-                if dy is not None:
-                    dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
-                roe = _primeiro_num(fund_data, "roe", "return_on_equity")
-                if roe is not None:
-                    dados["ROE"] = roe * 100.0 if -1.0 < roe < 1.0 else roe
-                ml = _primeiro_num(fund_data, "margem_liquida", "net_margin", "profit_margin", "profit_margins")
-                if ml is not None:
-                    dados["Margem Líq."] = ml * 100.0 if -1.0 < ml < 1.0 else ml
-                cr = _primeiro_num(fund_data, "crescimento_receita", "revenue_growth", "cagr_receita")
-                if cr is not None:
-                    dados["Cresc. Receita"] = cr * 100.0 if -1.0 < cr < 1.0 else cr
-                dados["EV/EBITDA"] = _primeiro_num(fund_data, "ev_ebitda", "ev_to_ebitda")
-                dados["Dív./PL"] = _primeiro_num(
-                    fund_data,
-                    "divida_liquida_pl",
-                    "net_debt_equity",
-                    "debt_to_equity",
-                    "div_liquida_pl",
-                )
-                seg = _primeiro_txt(fund_data, "sector", "setor", "segment", "industry")
-                if seg:
-                    dados["Setor"] = seg
-                fontes.append("bolsai")
+                usou_b = False
+                if dados["Preço"] is None:
+                    p = _primeiro_num(fund_data, "close_price", "price", "close", "cotacao", "preco")
+                    if p is not None:
+                        dados["Preço"] = p
+                        usou_b = True
+                if dados["P/L"] is None:
+                    pl = _primeiro_num(fund_data, "pl", "p_l", "pe_ratio", "trailing_pe", "pe")
+                    if pl is not None:
+                        dados["P/L"] = pl
+                        usou_b = True
+                if dados["P/VP"] is None:
+                    pvp = _primeiro_num(fund_data, "pvp", "p_vp", "pb_ratio", "price_to_book")
+                    if pvp is not None:
+                        dados["P/VP"] = pvp
+                        usou_b = True
+                if dados["DY 12m"] is None:
+                    dy = _primeiro_num(fund_data, "dividend_yield", "dy", "dy_12m", "dividend_yield_ttm")
+                    if dy is not None:
+                        dados["DY 12m"] = dy * 100.0 if 0 < dy < 1.0 else dy
+                        usou_b = True
+                if dados["ROE"] is None:
+                    roe = _primeiro_num(fund_data, "roe", "return_on_equity")
+                    if roe is not None:
+                        dados["ROE"] = roe * 100.0 if -1.0 < roe < 1.0 else roe
+                        usou_b = True
+                if dados["Margem Líq."] is None:
+                    ml = _primeiro_num(fund_data, "margem_liquida", "net_margin", "profit_margin", "profit_margins")
+                    if ml is not None:
+                        dados["Margem Líq."] = ml * 100.0 if -1.0 < ml < 1.0 else ml
+                        usou_b = True
+                if dados["Cresc. Receita"] is None:
+                    cr = _primeiro_num(fund_data, "crescimento_receita", "revenue_growth", "cagr_receita")
+                    if cr is not None:
+                        dados["Cresc. Receita"] = cr * 100.0 if -1.0 < cr < 1.0 else cr
+                        usou_b = True
+                if dados["EV/EBITDA"] is None:
+                    ev = _primeiro_num(fund_data, "ev_ebitda", "ev_to_ebitda")
+                    if ev is not None:
+                        dados["EV/EBITDA"] = ev
+                        usou_b = True
+                if dados["Dív./PL"] is None:
+                    dpl = _primeiro_num(fund_data, "divida_liquida_pl", "net_debt_equity", "debt_to_equity", "div_liquida_pl")
+                    if dpl is not None:
+                        dados["Dív./PL"] = dpl
+                        usou_b = True
+                if dados["Setor"] == "—":
+                    seg = _primeiro_txt(fund_data, "sector", "setor", "segment", "industry")
+                    if seg:
+                        dados["Setor"] = seg
+                if usou_b:
+                    fontes.append("bolsai")
             elif st_fund == 429:
                 dados["Status"] = "Cota bolsai (429)"
 
-            # Completa preço de fechamento se /fundamentals não trouxe
-            if dados["Preço"] is None and st_fund != 429:
-                quote_data, _ = _bolsai_get(f"/stocks/{tk_norm}/quote")
-                if quote_data:
-                    dados["Preço"] = _primeiro_num(quote_data, "close", "close_price", "price", "preco")
-                    if "bolsai" not in fontes:
-                        fontes.append("bolsai")
-
-    # 2) Fallback: completa apenas as lacunas com yfinance
-    campos_faltando = (
-        dados["Preço"] is None
-        or dados["P/VP"] is None
-        or dados["DY 12m"] is None
-        or (categoria == "fiis" and (dados["Últ. Prov."] is None or dados["Mín 52s"] is None or dados["Máx 52s"] is None))
-        or (
-            categoria != "fiis"
-            and (
-                dados["P/L"] is None
-                or dados["ROE"] is None
-                or dados["Margem Líq."] is None
-                or dados["Dív./PL"] is None
-                or (categoria == "crescimento" and (dados["Cresc. Receita"] is None or dados["EV/EBITDA"] is None))
-            )
-        )
-    )
-
-    if campos_faltando:
+    # 3) Fallback 2: yfinance (apenas último recurso se ainda faltar campo essencial)
+    if _campos_essenciais_faltando(dados, categoria):
         try:
-            tk = yf.Ticker(simbolo)
+            tk = yf.Ticker(f"{tk_norm}.SA")
             info = tk.info or {}
             usou_yf = False
 
@@ -1082,65 +1236,42 @@ def buscar_dados_fundamentalistas(ticker: str, categoria: str) -> dict:
                 if p is not None:
                     dados["Preço"] = float(p)
                     usou_yf = True
-
             if dados["DY 12m"] is None and info.get("dividendYield") is not None:
                 dy_f = float(info["dividendYield"])
                 dados["DY 12m"] = dy_f if dy_f > 1.5 else dy_f * 100.0
                 usou_yf = True
-
             if dados["P/L"] is None and info.get("trailingPE") is not None:
                 dados["P/L"] = float(info["trailingPE"])
                 usou_yf = True
-
             if dados["P/VP"] is None and info.get("priceToBook") is not None:
                 dados["P/VP"] = float(info["priceToBook"])
                 usou_yf = True
-
             if dados["ROE"] is None and info.get("returnOnEquity") is not None:
                 dados["ROE"] = _pct_yahoo(info.get("returnOnEquity"))
                 usou_yf = True
-
             if dados["Margem Líq."] is None and info.get("profitMargins") is not None:
                 dados["Margem Líq."] = _pct_yahoo(info.get("profitMargins"))
                 usou_yf = True
-
             if dados["Cresc. Receita"] is None and info.get("revenueGrowth") is not None:
                 dados["Cresc. Receita"] = _pct_yahoo(info.get("revenueGrowth"))
                 usou_yf = True
-
             if dados["EV/EBITDA"] is None and info.get("enterpriseToEbitda") is not None:
                 dados["EV/EBITDA"] = float(info["enterpriseToEbitda"])
                 usou_yf = True
-
             if dados["Dív./PL"] is None and info.get("debtToEquity") is not None:
                 d_pl = float(info["debtToEquity"])
-                # yfinance geralmente retorna debtToEquity em percentual (ex.: 85.4 -> 0.854)
                 dados["Dív./PL"] = d_pl / 100.0 if abs(d_pl) > 10 else d_pl
                 usou_yf = True
-
             if dados["Mín 52s"] is None and info.get("fiftyTwoWeekLow") is not None:
                 dados["Mín 52s"] = float(info["fiftyTwoWeekLow"])
                 usou_yf = True
-
             if dados["Máx 52s"] is None and info.get("fiftyTwoWeekHigh") is not None:
                 dados["Máx 52s"] = float(info["fiftyTwoWeekHigh"])
                 usou_yf = True
-
             if dados["Setor"] == "—":
                 setor_yf = info.get("sector") or info.get("industry")
                 if setor_yf:
                     dados["Setor"] = setor_yf
-
-            if categoria == "fiis" and (dados["Últ. Prov."] is None or dados["DY 12m"] is None):
-                divs = tk.dividends
-                if divs is not None and not divs.empty:
-                    if dados["Últ. Prov."] is None:
-                        dados["Últ. Prov."] = float(divs.iloc[-1])
-                        usou_yf = True
-                    if dados["DY 12m"] is None and dados["Preço"]:
-                        ult_12m = divs.tail(12).sum()
-                        dados["DY 12m"] = float(ult_12m) / dados["Preço"] * 100.0
-                        usou_yf = True
 
             if usou_yf:
                 fontes.append("yfinance")
@@ -1317,6 +1448,9 @@ def render_subaba_fundamentalista(
 
     with col_upd:
         if st.button("🔄 Atualizar dados", key=f"upd_{categoria}", width="stretch"):
+            carregar_fundamentus_acoes.clear()
+            carregar_fundamentus_fiis.clear()
+            buscar_ultimo_provento_fii_fundamentus.clear()
             buscar_dados_fundamentalistas.clear()
             st.rerun()
 
@@ -1974,8 +2108,8 @@ def main() -> None:
     with aba_fund:
         st.subheader("Análise Fundamentalista Automática (B3)")
         st.caption(
-            "Fonte principal: **bolsai** (cache de 12 horas para economizar cota gratuita). "
-            "Complemento automático via **Yahoo Finance (`.SA`)** para lacunas."
+            "Fonte principal: **Fundamentus** (em lote, sem chave e cache de 12h). "
+            "Complemento automático: **bolsai** → **Yahoo Finance (`.SA`)**."
         )
 
         selic_bcb, selic_data = buscar_selic_bcb()
@@ -2026,7 +2160,7 @@ def main() -> None:
         st.subheader("Configurações e Sincronização")
         sync_label = st.session_state.get("ultimo_sync", "—")
         tem_arquivo = st.session_state.get("github_db_sha") is not None
-        bolsai_status = "Configurada" if _bolsai_key() else "Não configurada (usando apenas yfinance)"
+        bolsai_status = "Configurada (fallback)" if _bolsai_key() else "Não configurada"
         bolsai_rem = st.session_state.get("bolsai_remaining")
 
         st.write(f"**Status do banco remoto:** {'Conectado' if tem_arquivo else 'Aguardando 1º registro'}")
