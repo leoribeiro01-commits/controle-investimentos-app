@@ -16,7 +16,7 @@ import streamlit as st
 import yfinance as yf
 
 st.set_page_config(
-    page_title="Controle de Investimentos B3",
+    page_title="Sistema LSR B3 — Controle de Investimentos",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -182,20 +182,68 @@ def tela_login() -> bool:
     if st.session_state.get("autenticado"):
         return True
 
-    st.title("📈 Controle de Investimentos B3")
-    st.write("Acesso protegido. Digite sua senha para continuar.")
+    st.markdown(
+        """
+        <style>
+            .login-spacer { height: 6vh; }
+            .login-brand {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                text-align: center;
+                padding: 1rem 0;
+            }
+        </style>
+        <div class="login-spacer"></div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    with st.form("form_login"):
-        senha_digitada = st.text_input("Senha", type="password")
-        entrar = st.form_submit_button("Entrar", type="primary")
+    _, col_logo, col_gap, col_form, _ = st.columns([0.8, 2.2, 0.4, 2.4, 0.8], vertical_alignment="center")
 
-    if entrar:
-        senha_correta = str(st.secrets["APP_PASSWORD"])
-        if hmac.compare_digest(senha_digitada, senha_correta):
-            st.session_state["autenticado"] = True
-            st.rerun()
+    with col_logo:
+        logo_path = Path(__file__).parent / "logo_lsr_b3.png"
+        if logo_path.exists():
+            _, c_img, _ = st.columns([0.5, 3.0, 0.5])
+            with c_img:
+                st.image(str(logo_path), use_container_width=True)
         else:
-            st.error("Senha incorreta.")
+            st.markdown(
+                """
+                <div class="login-brand">
+                    <div style="width:180px;height:180px;border-radius:50%;
+                                background:#0b1f3a;border:4px solid #d4af37;
+                                display:flex;flex-direction:column;align-items:center;justify-content:center;
+                                color:#f5d061;font-weight:700;font-size:28px;letter-spacing:2px;">
+                        LSR
+                        <span style="font-size:12px;color:#2ecc71;letter-spacing:1px;margin-top:4px;">B3</span>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        st.markdown(
+            "<h3 style='text-align:center; margin-top:0.5rem; margin-bottom:0.1rem;'>Sistema LSR B3</h3>"
+            "<p style='text-align:center; color:#8899a6; margin-top:0;'>Controle de Investimentos</p>",
+            unsafe_allow_html=True,
+        )
+
+    with col_form:
+        with st.container(border=True):
+            st.markdown("### 🔐 Acesso Restrito")
+            st.caption("Digite sua senha para acessar sua carteira e análises.")
+            with st.form("form_login"):
+                senha_digitada = st.text_input("Senha", type="password", placeholder="••••••••")
+                entrar = st.form_submit_button("Entrar", type="primary", use_container_width=True)
+
+            if entrar:
+                senha_correta = str(st.secrets["APP_PASSWORD"])
+                if hmac.compare_digest(senha_digitada, senha_correta):
+                    st.session_state["autenticado"] = True
+                    st.rerun()
+                else:
+                    st.error("Senha incorreta.")
 
     return False
 
@@ -1723,7 +1771,6 @@ def _simular_alocacao_inteligente(
                 if preco <= 0 or preco > saldo + 1e-9:
                     continue
                 if teto_ativo is not None:
-                    # Garante compra ao menos se couber no teto; se teto < 1 unidade mas é menor que o orçamento, respeita teto
                     qtd_max_teto = math.floor((teto_ativo + 1e-9) / preco)
                     qtd_max_saldo = math.floor((saldo + 1e-9) / preco)
                     qtd_add = min(qtd_max_teto, qtd_max_saldo)
@@ -2121,7 +2168,7 @@ def main() -> None:
     # Cabeçalho superior limpo com botão Sair no topo direito
     col_titulo, col_sair = st.columns([8, 1])
     with col_titulo:
-        st.title("📈 Controle de Investimentos — B3")
+        st.title("📈 Sistema LSR B3 — Controle de Investimentos")
     with col_sair:
         st.write("")
         if st.button("🚪 Sair", width="stretch"):
