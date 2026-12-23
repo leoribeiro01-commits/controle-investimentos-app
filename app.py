@@ -1658,48 +1658,112 @@ def render_subaba_fundamentalista(
                 st.error(msg)
 
 
+def _chave_desconto_ativo(categoria: str, ativo: dict) -> tuple:
+    """Menor tupla = ativo mais descontado pelos fundamentos dentro da categoria."""
+    if categoria == "dividendos":
+        ms = ativo.get("Margem Seg.")
+        dy = ativo.get("DY 12m")
+        ms_val = float(ms) if (ms is not None and not pd.isna(ms)) else -1e9
+        dy_val = float(dy) if (dy is not None and not pd.isna(dy)) else -1e9
+        return (-ms_val, -dy_val, ativo["Ticker"])
+    if categoria == "crescimento":
+        premio = ativo.get("Prêmio Selic")
+        ev = ativo.get("EV/EBITDA")
+        premio_val = float(premio) if (premio is not None and not pd.isna(premio)) else -1e9
+        ev_val = float(ev) if (ev is not None and not pd.isna(ev)) else 1e9
+        return (-premio_val, ev_val, ativo["Ticker"])
+    # fiis: menor P/VP; empate -> maior DY 12m
+    pvp = ativo.get("P/VP")
+    dy = ativo.get("DY 12m")
+    pvp_val = float(pvp) if (pvp is not None and not pd.isna(pvp)) else 1e9
+    dy_val = float(dy) if (dy is not None and not pd.isna(dy)) else -1e9
+    return (pvp_val, -dy_val, ativo["Ticker"])
+
+
 def _simular_alocacao_inteligente(
     valor_aporte: float,
     categorias_cfg: list[tuple[str, str, float]],
     selecionados_por_cat: dict[str, list[dict]],
+    estrategia: str = "desconto",
+    limite_pct_ativo: float = 100.0,
 ) -> tuple[dict[str, dict[str, int]], float, list[str]]:
     """
-    1) Distribui o orçamento de cada categoria equilibrando o valor alocado entre os ativos (1 unidade por vez).
-    2) Junta as sobras e compra unidades adicionais de qualquer ativo selecionado que caiba no caixa restante,
-       priorizando a categoria mais abaixo da meta percentual.
+    1) Distribui o orçamento de cada categoria conforme a estratégia:
+       - "desconto": prioriza ativos mais descontados pelos fundamentos (respeitando teto % opcional por ativo).
+       - "equilibrada": compra 1 unidade por vez priorizando o ativo com menor valor alocado.
+    2) Junta as sobras em caixa global e compra unidades adicionais de qualquer ativo selecionado que caiba,
+       priorizando a categoria mais abaixo da meta percentual teórica.
     """
     qtds: dict[str, dict[str, int]] = {chave: {} for chave, _, _ in categorias_cfg}
     alocado_ativo: dict[str, dict[str, float]] = {chave: {} for chave, _, _ in categorias_cfg}
     alocado_cat: dict[str, float] = {chave: 0.0 for chave, _, _ in categorias_cfg}
+    orcamento_cat: dict[str, float] = {}
     sobra_cat: dict[str, float] = {}
     metas_cat: dict[str, float] = {chave: pct for chave, _, pct in categorias_cfg}
     compras_sobra: list[str] = []
 
     for chave, _, pct in categorias_cfg:
         ativos = selecionados_por_cat.get(chave, [])
-        saldo = valor_aporte * (pct / 100.0)
+        orc = valor_aporte * (pct / 100.0)
+        orcamento_cat[chave] = orc
+        saldo = orc
+        teto_ativo = orc * (limite_pct_ativo / 100.0) if (estrategia == "desconto" and limite_pct_ativo < 100.0) else None
 
         for a in ativos:
             tk = a["Ticker"]
             qtds[chave][tk] = 0
             alocado_ativo[chave][tk] = 0.0
 
-        # Fase 1: diversificação livre dentro da categoria
-        while ativos and saldo > 0:
-            viaveis = [a for a in ativos if float(a["Preço"]) <= saldo + 1e-9]
-            if not viaveis:
-                break
-            # Prioriza quem tem menor valor alocado na categoria (em empate, maior preço primeiro para usar bem o saldo)
-            escolhido = min(
-                viaveis,
-                key=lambda a: (alocado_ativo[chave][a["Ticker"]], -float(a["Preço"])),
-            )
-            tk = escolhido["Ticker"]
-            preco = float(escolhido["Preço"])
-            qtds[chave][tk] += 1
-            alocado_ativo[chave][tk] += preco
-            alocado_cat[chave] += preco
-            saldo -= preco
+        # Fase 1: alocação dentro da categoria
+        if estrategia == "desconto":
+            ativos_ord = sorted(ativos, key=lambda a: _chave_desconto_ativo(chave, a))
+            for a in ativos_ord:
+                tk = a["Ticker"]
+                preco = float(a["Preço"])
+                if preco <= 0 or preco > saldo + 1e-9:
+                    continue
+                if teto_ativo is not None:
+                    # Garante compra ao menos se couber no teto; se teto < 1 unidade mas é menor que o orçamento, respeita teto
+                    qtd_max_teto = math.floor((teto_ativo + 1e-9) / preco)
+                    qtd_max_saldo = math.floor((saldo + 1e-9) / preco)
+                    qtd_add = min(qtd_max_teto, qtd_max_saldo)
+                else:
+                    qtd_add = math.floor((saldo + 1e-9) / preco)
+
+                if qtd_add > 0:
+                    custo = qtd_add * preco
+                    qtds[chave][tk] += qtd_add
+                    alocado_ativo[chave][tk] += custo
+                    alocado_cat[chave] += custo
+                    saldo -= custo
+
+            # Se sobrou saldo dentro da categoria porque o teto bloqueou, completa usando os mais descontados que caibam
+            while ativos_ord and saldo > 0:
+                viaveis = [a for a in ativos_ord if float(a["Preço"]) <= saldo + 1e-9]
+                if not viaveis:
+                    break
+                escolhido = viaveis[0]
+                tk = escolhido["Ticker"]
+                preco = float(escolhido["Preço"])
+                qtds[chave][tk] += 1
+                alocado_ativo[chave][tk] += preco
+                alocado_cat[chave] += preco
+                saldo -= preco
+        else:
+            while ativos and saldo > 0:
+                viaveis = [a for a in ativos if float(a["Preço"]) <= saldo + 1e-9]
+                if not viaveis:
+                    break
+                escolhido = min(
+                    viaveis,
+                    key=lambda a: (alocado_ativo[chave][a["Ticker"]], -float(a["Preço"])),
+                )
+                tk = escolhido["Ticker"]
+                preco = float(escolhido["Preço"])
+                qtds[chave][tk] += 1
+                alocado_ativo[chave][tk] += preco
+                alocado_cat[chave] += preco
+                saldo -= preco
 
         sobra_cat[chave] = max(saldo, 0.0)
 
@@ -1716,11 +1780,12 @@ def _simular_alocacao_inteligente(
         if not viaveis:
             break
 
-        # Prioriza categoria mais abaixo da meta % teórica; depois, ativo menos alocado
         def _prioridade(item):
             ch, a = item
             pct_real = (alocado_cat[ch] / valor_aporte * 100.0) if valor_aporte > 0 else 0.0
             desvio_meta = pct_real - metas_cat[ch]  # mais negativo = mais atrasada
+            if estrategia == "desconto":
+                return (desvio_meta, _chave_desconto_ativo(ch, a))
             return (desvio_meta, alocado_ativo[ch][a["Ticker"]], -float(a["Preço"]))
 
         ch_esc, a_esc = min(viaveis, key=_prioridade)
@@ -1738,8 +1803,8 @@ def _simular_alocacao_inteligente(
 def render_subaba_simulacao(ipca_ref: float, selic_ref: float) -> None:
     st.markdown("#### 🧮 Simulação de Aporte (apenas ativos `✅ Apto`)")
     st.caption(
-        "Distribui o aporte respeitando a proporção entre categorias e a diversificação livre dentro de cada uma. "
-        "As sobras são reaproveitadas automaticamente para comprar qualquer ativo aprovado que caiba no saldo restante."
+        "Distribui o aporte respeitando a proporção entre categorias e reaproveitando sobras automaticamente "
+        "para comprar qualquer ativo aprovado que caiba no saldo restante."
     )
 
     cv, cp1, cp2, cp3 = st.columns([1.8, 1.0, 1.0, 1.0])
@@ -1783,11 +1848,47 @@ def render_subaba_simulacao(ipca_ref: float, selic_ref: float) -> None:
             key="sim_pct_fiis",
         )
 
-    filtrar_teto_div = st.checkbox(
-        "Ocultar ações de Dividendos com Preço acima do Preço Teto (Barsi 6%)",
-        value=True,
-        key="sim_filtrar_teto_div",
-    )
+    ce1, ce2, ce3 = st.columns([2.2, 1.4, 2.0])
+    with ce1:
+        modo_label = st.radio(
+            "Estratégia dentro de cada categoria",
+            options=[
+                "Mais descontados (ranking fundamentalista)",
+                "Equilibrada (diversificação livre)",
+            ],
+            horizontal=True,
+            key="sim_estrategia",
+        )
+        estrategia = "desconto" if modo_label.startswith("Mais descontados") else "equilibrada"
+    with ce2:
+        if estrategia == "desconto":
+            limite_pct_ativo = float(
+                st.slider(
+                    "Limite máx. por ativo na categoria (%)",
+                    min_value=10,
+                    max_value=100,
+                    value=50,
+                    step=10,
+                    key="sim_limite_ativo",
+                    help="Evita concentrar 100% da categoria em um único ativo. Use 100% para comprar sem trava.",
+                )
+            )
+        else:
+            limite_pct_ativo = 100.0
+    with ce3:
+        st.write("")
+        filtrar_teto_div = st.checkbox(
+            "Ocultar ações de Dividendos com Preço acima do Preço Teto (Barsi 6%)",
+            value=True,
+            key="sim_filtrar_teto_div",
+        )
+
+    if estrategia == "desconto":
+        st.caption(
+            "**Critério de desconto:** Dividendos = maior **Margem Seg. (Barsi)** • "
+            "Crescimento = maior **Prêmio Selic (EY − Selic)** e menor **EV/EBITDA** • "
+            "FIIs/Fiagros = menor **P/VP** e maior **DY 12m**."
+        )
 
     soma_pct = round(pct_div + pct_cresc + pct_fiis, 2)
     if abs(soma_pct - 100.0) > 0.01:
@@ -1822,7 +1923,15 @@ def render_subaba_simulacao(ipca_ref: float, selic_ref: float) -> None:
                             <= pd.to_numeric(df_ok["Preço Teto"], errors="coerce")
                         )
                     ].copy()
-                df_ok = df_ok.sort_values("Ticker").reset_index(drop=True)
+                if not df_ok.empty:
+                    if estrategia == "desconto":
+                        registros_ord = sorted(
+                            df_ok.to_dict(orient="records"),
+                            key=lambda r: _chave_desconto_ativo(chave, r),
+                        )
+                        df_ok = pd.DataFrame(registros_ord)
+                    else:
+                        df_ok = df_ok.sort_values("Ticker").reset_index(drop=True)
             else:
                 df_ok = pd.DataFrame()
             aptos_por_cat[chave] = df_ok
@@ -1848,7 +1957,11 @@ def render_subaba_simulacao(ipca_ref: float, selic_ref: float) -> None:
         selecionados_por_cat[chave] = df_sel.to_dict(orient="records")
 
     qtds_sugeridas, sobra_final, compras_sobra = _simular_alocacao_inteligente(
-        valor_aporte, categorias_cfg, selecionados_por_cat
+        valor_aporte,
+        categorias_cfg,
+        selecionados_por_cat,
+        estrategia=estrategia,
+        limite_pct_ativo=limite_pct_ativo,
     )
 
     total_investido_geral = 0.0
@@ -1904,6 +2017,7 @@ def render_subaba_simulacao(ipca_ref: float, selic_ref: float) -> None:
                     else 0.0
                 )
                 total_prov_mensal_est += prov_mensal
+                item_tabela["Margem Seg."] = fmt_pct(row.get("Margem Seg."), 2, sinal=True)
                 item_tabela["DY 12m"] = fmt_pct(dy)
                 item_tabela["Preço Teto (6%)"] = (
                     fmt_brl(row["Preço Teto"]) if row.get("Preço Teto") is not None else "—"
@@ -1919,13 +2033,14 @@ def render_subaba_simulacao(ipca_ref: float, selic_ref: float) -> None:
                 else:
                     prov_mensal = 0.0
                 total_prov_mensal_est += prov_mensal
-                item_tabela["DY 12m"] = fmt_pct(dy)
                 item_tabela["P/VP"] = fmt_num(row.get("P/VP"))
+                item_tabela["DY 12m"] = fmt_pct(dy)
                 item_tabela["Prov. Mensal Est."] = fmt_brl(prov_mensal)
             else:
+                item_tabela["Prêmio Selic"] = fmt_pct(row.get("Prêmio Selic"), 2, sinal=True)
+                item_tabela["EV/EBITDA"] = fmt_num(row.get("EV/EBITDA"))
                 item_tabela["P/L"] = fmt_num(row.get("P/L"))
                 item_tabela["EY (1/P/L)"] = fmt_pct(row.get("EY"))
-                item_tabela["Prêmio Selic"] = fmt_pct(row.get("Prêmio Selic"), 2, sinal=True)
 
             linhas_cat.append(item_tabela)
 
