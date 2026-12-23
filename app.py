@@ -1,6 +1,7 @@
 import base64
 import hmac
 import io
+import math
 import re
 import sqlite3
 import tempfile
@@ -1449,6 +1450,18 @@ def avaliar_ativo(row: dict, categoria: str, ipca_ref: float, selic_ref: float) 
     }
 
 
+def coletar_avaliados_categoria(categoria: str, ipca_ref: float, selic_ref: float) -> pd.DataFrame:
+    df_wl = carregar_watchlist(categoria)
+    if df_wl.empty:
+        return pd.DataFrame()
+    resultados = []
+    for t in df_wl["ticker"].tolist():
+        d = buscar_dados_fundamentalistas(t, categoria)
+        av = avaliar_ativo(d, categoria, ipca_ref, selic_ref)
+        resultados.append({**d, **av})
+    return pd.DataFrame(resultados)
+
+
 def render_subaba_fundamentalista(
     categoria: str,
     titulo: str,
@@ -1537,13 +1550,7 @@ def render_subaba_fundamentalista(
         return
 
     with st.spinner(f"Buscando dados automáticos de {titulo}..."):
-        resultados = []
-        for t in df_wl["ticker"].tolist():
-            d = buscar_dados_fundamentalistas(t, categoria)
-            av = avaliar_ativo(d, categoria, ipca_ref, selic_ref)
-            resultados.append({**d, **av})
-
-    df_res = pd.DataFrame(resultados)
+        df_res = coletar_avaliados_categoria(categoria, ipca_ref, selic_ref)
 
     if categoria == "dividendos":
         exib = pd.DataFrame(
@@ -1649,6 +1656,223 @@ def render_subaba_fundamentalista(
                 st.rerun()
             else:
                 st.error(msg)
+
+
+def render_subaba_simulacao(ipca_ref: float, selic_ref: float) -> None:
+    st.markdown("#### 🧮 Simulação de Aporte (apenas ativos `✅ Apto`)")
+    st.caption(
+        "Distribui o valor do aporte conforme a proporção definida entre **Dividendos**, **Crescimento** e "
+        "**FIIs / Fiagros**, exibindo somente os ativos que passaram em todos os filtros fundamentalistas."
+    )
+
+    cv, cp1, cp2, cp3 = st.columns([1.8, 1.0, 1.0, 1.0])
+    with cv:
+        valor_aporte = st.number_input(
+            "Valor do aporte (R$)",
+            min_value=0.0,
+            value=1000.00,
+            step=100.00,
+            format="%.2f",
+            key="sim_valor_aporte",
+        )
+    with cp1:
+        pct_div = st.number_input(
+            "Dividendos (%)",
+            min_value=0.0,
+            max_value=100.0,
+            value=50.0,
+            step=5.0,
+            format="%.1f",
+            key="sim_pct_div",
+        )
+    with cp2:
+        pct_cresc = st.number_input(
+            "Crescimento (%)",
+            min_value=0.0,
+            max_value=100.0,
+            value=20.0,
+            step=5.0,
+            format="%.1f",
+            key="sim_pct_cresc",
+        )
+    with cp3:
+        pct_fiis = st.number_input(
+            "FIIs / Fiagros (%)",
+            min_value=0.0,
+            max_value=100.0,
+            value=30.0,
+            step=5.0,
+            format="%.1f",
+            key="sim_pct_fiis",
+        )
+
+    soma_pct = round(pct_div + pct_cresc + pct_fiis, 2)
+    if abs(soma_pct - 100.0) > 0.01:
+        st.error(f"A soma das proporções precisa ser **100%** (atual: **{fmt_pct(soma_pct, 1)}**).")
+        return
+
+    if valor_aporte <= 0:
+        st.info("Informe um valor de aporte maior que zero para calcular as quantidades.")
+        return
+
+    categorias_cfg = [
+        ("dividendos", "💵 Ações de Dividendos", pct_div),
+        ("crescimento", "🚀 Ações de Crescimento", pct_cresc),
+        ("fiis", "🏢 FIIs / Fiagros", pct_fiis),
+    ]
+
+    with st.spinner("Carregando ativos aprovados nos filtros fundamentalistas..."):
+        aptos_por_cat: dict[str, pd.DataFrame] = {}
+        for chave, _, _ in categorias_cfg:
+            df_av = coletar_avaliados_categoria(chave, ipca_ref, selic_ref)
+            if not df_av.empty:
+                df_ok = df_av[
+                    (df_av["Avaliação"] == "✅ Apto")
+                    & df_av["Preço"].notna()
+                    & (pd.to_numeric(df_av["Preço"], errors="coerce") > 0)
+                ].copy()
+                df_ok = df_ok.sort_values("Ticker").reset_index(drop=True)
+            else:
+                df_ok = pd.DataFrame()
+            aptos_por_cat[chave] = df_ok
+
+    total_investido_geral = 0.0
+    total_troco_geral = 0.0
+    total_prov_mensal_est = 0.0
+    linhas_resumo_cat = []
+
+    for chave, label_cat, pct_cat in categorias_cfg:
+        orcamento_cat = valor_aporte * (pct_cat / 100.0)
+        st.markdown(f"##### {label_cat} — {fmt_pct(pct_cat, 1)} ({fmt_brl(orcamento_cat)})")
+
+        if pct_cat <= 0:
+            st.caption("Proporção definida como 0% para esta categoria.")
+            continue
+
+        df_aptos = aptos_por_cat[chave]
+        if df_aptos.empty:
+            st.warning(
+                f"Nenhum ativo **✅ Apto** com cotação válida em **{label_cat}** "
+                "(adicione tickers na aba correspondente ou ajuste os parâmetros de referência)."
+            )
+            total_troco_geral += orcamento_cat
+            linhas_resumo_cat.append(
+                {
+                    "Categoria": label_cat,
+                    "Meta (%)": fmt_pct(pct_cat, 1),
+                    "Orçamento": fmt_brl(orcamento_cat),
+                    "Alocado": fmt_brl(0.0),
+                    "Troco": fmt_brl(orcamento_cat),
+                }
+            )
+            continue
+
+        todos_tickers = df_aptos["Ticker"].tolist()
+        selecionados = st.multiselect(
+            f"Ativos aprovados para simular em {label_cat}",
+            options=todos_tickers,
+            default=todos_tickers,
+            key=f"sim_sel_{chave}",
+        )
+
+        if not selecionados:
+            st.info(f"Selecione ao menos 1 ativo em {label_cat} para calcular as quantidades.")
+            total_troco_geral += orcamento_cat
+            linhas_resumo_cat.append(
+                {
+                    "Categoria": label_cat,
+                    "Meta (%)": fmt_pct(pct_cat, 1),
+                    "Orçamento": fmt_brl(orcamento_cat),
+                    "Alocado": fmt_brl(0.0),
+                    "Troco": fmt_brl(orcamento_cat),
+                }
+            )
+            continue
+
+        df_sel = df_aptos[df_aptos["Ticker"].isin(selecionados)].copy()
+        alvo_por_ativo = orcamento_cat / len(df_sel)
+
+        linhas_cat = []
+        investido_cat = 0.0
+        for row in df_sel.to_dict(orient="records"):
+            preco = float(row["Preço"])
+            qtd = math.floor(alvo_por_ativo / preco) if preco > 0 else 0
+            valor_usado = qtd * preco
+            troco_item = max(alvo_por_ativo - valor_usado, 0.0)
+            investido_cat += valor_usado
+
+            item_tabela = {
+                "Ticker": row["Ticker"],
+                "Preço Atual": fmt_brl(preco),
+                "Alvo / Ativo": fmt_brl(alvo_por_ativo),
+                "Qtd Sugerida": int(qtd),
+                "Valor Estimado": fmt_brl(valor_usado),
+                "Troco": fmt_brl(troco_item),
+            }
+
+            if chave == "dividendos":
+                dy = row.get("DY 12m")
+                prov_mensal = (valor_usado * (float(dy) / 100.0) / 12.0) if (dy is not None and not pd.isna(dy)) else 0.0
+                total_prov_mensal_est += prov_mensal
+                item_tabela["DY 12m"] = fmt_pct(dy)
+                item_tabela["Preço Teto (6%)"] = fmt_brl(row["Preço Teto"]) if row.get("Preço Teto") is not None else "—"
+                item_tabela["Prov. Mensal Est."] = fmt_brl(prov_mensal)
+            elif chave == "fiis":
+                dy = row.get("DY 12m")
+                ult_prov = row.get("Últ. Prov.")
+                if ult_prov is not None and not pd.isna(ult_prov) and float(ult_prov) > 0:
+                    prov_mensal = qtd * float(ult_prov)
+                elif dy is not None and not pd.isna(dy):
+                    prov_mensal = valor_usado * (float(dy) / 100.0) / 12.0
+                else:
+                    prov_mensal = 0.0
+                total_prov_mensal_est += prov_mensal
+                item_tabela["DY 12m"] = fmt_pct(dy)
+                item_tabela["P/VP"] = fmt_num(row.get("P/VP"))
+                item_tabela["Prov. Mensal Est."] = fmt_brl(prov_mensal)
+            else:
+                item_tabela["P/L"] = fmt_num(row.get("P/L"))
+                item_tabela["EY (1/P/L)"] = fmt_pct(row.get("EY"))
+                item_tabela["Prêmio Selic"] = fmt_pct(row.get("Prêmio Selic"), 2, sinal=True)
+
+            linhas_cat.append(item_tabela)
+
+        troco_cat = max(orcamento_cat - investido_cat, 0.0)
+        total_investido_geral += investido_cat
+        total_troco_geral += troco_cat
+
+        st.dataframe(pd.DataFrame(linhas_cat), width="stretch", height="content", hide_index=True)
+        st.caption(
+            f"**Subtotal {label_cat}:** Alocado **{fmt_brl(investido_cat)}** • "
+            f"Troco da categoria **{fmt_brl(troco_cat)}**"
+        )
+        linhas_resumo_cat.append(
+            {
+                "Categoria": label_cat,
+                "Meta (%)": fmt_pct(pct_cat, 1),
+                "Orçamento": fmt_brl(orcamento_cat),
+                "Alocado": fmt_brl(investido_cat),
+                "Troco": fmt_brl(troco_cat),
+            }
+        )
+
+    st.divider()
+    st.markdown("##### 📌 Resumo Geral da Simulação")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Aporte Informado", fmt_brl(valor_aporte))
+    m2.metric("Total Alocado", fmt_brl(total_investido_geral))
+    m3.metric("Troco Total (Não Alocado)", fmt_brl(total_troco_geral))
+    m4.metric(
+        "Proventos Mensais Est.",
+        fmt_brl(total_prov_mensal_est),
+        help="Estimativa baseada no DY 12m (Dividendos) e no Último Provento (ou DY 12m) para FIIs.",
+    )
+    if linhas_resumo_cat:
+        st.dataframe(pd.DataFrame(linhas_resumo_cat), width="stretch", height="content", hide_index=True)
+    st.caption(
+        "Simulação de apoio à decisão baseada nos preços atuais em cache e em quantidades inteiras (lote padrão/fracionário). "
+        "Não constitui recomendação de compra."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2222,8 +2446,13 @@ def main() -> None:
             else:
                 st.caption("🟠 BCB indisponível no momento — usando valor manual de Selic.")
 
-        sub_div, sub_cresc, sub_fiis = st.tabs(
-            ["💵 Ações de Dividendos", "🚀 Ações de Crescimento", "🏢 FIIs / Fiagros"]
+        sub_div, sub_cresc, sub_fiis, sub_sim = st.tabs(
+            [
+                "💵 Ações de Dividendos",
+                "🚀 Ações de Crescimento",
+                "🏢 FIIs / Fiagros",
+                "🧮 Simulação de Aporte",
+            ]
         )
         with sub_div:
             render_subaba_fundamentalista("dividendos", "Ações de Dividendos", df_ops, ipca_ref, selic_ref)
@@ -2231,6 +2460,8 @@ def main() -> None:
             render_subaba_fundamentalista("crescimento", "Ações de Crescimento", df_ops, ipca_ref, selic_ref)
         with sub_fiis:
             render_subaba_fundamentalista("fiis", "FIIs / Fiagros", df_ops, ipca_ref, selic_ref)
+        with sub_sim:
+            render_subaba_simulacao(ipca_ref, selic_ref)
 
     # --- ABA 5: CONFIGURAÇÕES ---
     with aba_cfg:
